@@ -224,7 +224,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.4.12"
+    plugin_version = "0.4.13"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brushflow_"
@@ -641,6 +641,8 @@ class BrushFlow(_PluginBase):
             self._prefilter_cfg.update(payload.get("prefilter") or {})
         if isinstance(payload.get("random_fallback"), dict):
             self._random_cfg.update(payload.get("random_fallback") or {})
+            # 固定槽位参数已废弃，统一改用 reserve_percent。
+            self._random_cfg.pop("reserve_slots", None)
         self.save_data("upload_cfg", self._upload_cfg)
         self.save_data("prefilter_cfg", self._prefilter_cfg)
         self.save_data("random_cfg", self._random_cfg)
