@@ -15,7 +15,7 @@ import {
 const props = defineProps({
   api: { type: Object, default: () => ({}) },
   pluginId: { type: String, default: 'BrushFlow' },
-  initialTab: { type: String, default: 'overview' },
+  initialTab: { type: String, default: 'uploads' },
   showClose: { type: Boolean, default: false },
   compact: { type: Boolean, default: false },
 })
@@ -39,6 +39,11 @@ const selectedTaskId = ref('')
 const activeTab = ref(props.initialTab)
 const torrentState = ref('active')
 const torrentPage = ref(1)
+const uploadRecords = ref([])
+const uploadStatus = ref({})
+const uploadLoading = ref(false)
+const uploadError = ref('')
+const uploadFilter = ref('all')
 const editorOpen = ref(false)
 const editorTask = ref(cloneTask())
 const deleteDialog = ref(false)
@@ -325,6 +330,57 @@ function formatSiteRatio(siteRatio) {
   return Number(siteRatio.current || 0).toFixed(2)
 }
 
+const uploadRows = computed(() => {
+  const rows = Array.isArray(uploadRecords.value) ? uploadRecords.value : []
+  if (uploadFilter.value === 'all') return rows
+  if (uploadFilter.value === 'done') return rows.filter(item => item.status === 'done')
+  if (uploadFilter.value === 'review') return rows.filter(item => ['review', 'retry'].includes(item.status))
+  if (uploadFilter.value === 'copying') return rows.filter(item => ['copying', 'planned', 'uploading'].includes(item.status))
+  return rows
+})
+const uploadCounts = computed(() => {
+  const rows = Array.isArray(uploadRecords.value) ? uploadRecords.value : []
+  return {
+    total: rows.length,
+    done: rows.filter(item => item.status === 'done').length,
+    copying: rows.filter(item => ['copying', 'planned', 'uploading'].includes(item.status)).length,
+    review: rows.filter(item => ['review', 'retry'].includes(item.status)).length,
+  }
+})
+const uploadHeaders = [
+  { title: '时间', key: 'ts', sortable: false },
+  { title: '影片 / 种子', key: 'name', sortable: false },
+  { title: '状态', key: 'status', sortable: false },
+  { title: '原因 / 标题', key: 'reason', sortable: false },
+  { title: '上传目标', key: 'target_name', sortable: false },
+]
+
+function uploadStateText(rec) {
+  const map = { done: '已上传', copying: '上传中', planned: '待上传', uploading: '上传中', retry: '重试中', review: '已拒绝/待定' }
+  return map[rec?.status] || rec?.status || '-'
+}
+function uploadStateColor(rec) {
+  const map = { done: 'success', copying: 'info', planned: 'info', uploading: 'info', retry: 'warning', review: 'secondary' }
+  return map[rec?.status] || 'secondary'
+}
+
+async function loadUploadRecords() {
+  uploadLoading.value = true
+  uploadError.value = ''
+  try {
+    const [rows, state] = await Promise.all([
+      props.api.get(`${pluginBase.value}/upload/records?limit=200`).then(unwrapResponse),
+      props.api.get(`${pluginBase.value}/upload/status`).then(unwrapResponse),
+    ])
+    uploadRecords.value = Array.isArray(rows) ? rows : []
+    uploadStatus.value = state || {}
+  } catch (err) {
+    uploadError.value = String(err?.message || err || '加载直传台账失败')
+  } finally {
+    uploadLoading.value = false
+  }
+}
+
 watch(
   () => props.initialTab,
   value => {
@@ -334,8 +390,9 @@ watch(
 
 onMounted(async () => {
   await loadStatus({ preserveSelection: false })
+  await loadUploadRecords()
   refreshTimer = window.setInterval(() => {
-    if (!editorOpen.value && document.visibilityState === 'visible') loadStatus()
+    if (!editorOpen.value && document.visibilityState === 'visible') { loadStatus(); loadUploadRecords() }
   }, 30000)
 })
 
@@ -352,8 +409,8 @@ defineExpose({ loadStatus, refreshAll, loading, saving })
       <div class="brushflow-page__identity">
         <VIcon icon="mdi-sync" color="primary" size="28" />
         <div>
-          <h1>站点刷流</h1>
-          <p>多站点任务独立调度与托管</p>
+          <h1>刷流直传 115</h1>
+          <p>多站点刷流 · 预筛 · 精判 · CD2 直传 115</p>
         </div>
       </div>
       <div class="brushflow-page__actions">
@@ -553,6 +610,7 @@ defineExpose({ loadStatus, refreshAll, loading, saving })
           <VTabs v-model="activeTab" color="primary" class="brushflow-tabs">
             <VTab value="overview">任务概览</VTab>
             <VTab value="diagnostics">运行诊断</VTab>
+            <VTab value="uploads">直传台账</VTab>
             <VTab value="config">任务配置</VTab>
           </VTabs>
 
@@ -829,6 +887,52 @@ defineExpose({ loadStatus, refreshAll, loading, saving })
                   </div>
                 </VSheet>
               </div>
+            </VWindowItem>
+            <VWindowItem value="uploads">
+              <div class="brushflow-stat-grid">
+                <VSheet class="brushflow-stat app-surface-static"><span>台账总数</span><strong>{{ uploadCounts.total }}</strong><small>当前插件全部直传记录</small></VSheet>
+                <VSheet class="brushflow-stat app-surface-static"><span>已上传 115</span><strong>{{ uploadCounts.done }}</strong><small>done</small></VSheet>
+                <VSheet class="brushflow-stat app-surface-static"><span>上传/重试中</span><strong>{{ uploadCounts.copying }}</strong><small>copying / planned</small></VSheet>
+                <VSheet class="brushflow-stat app-surface-static"><span>被拒 / 待定</span><strong>{{ uploadCounts.review }}</strong><small>review / retry</small></VSheet>
+              </div>
+              <VSheet tag="section" class="brushflow-panel app-surface-static">
+                <header class="brushflow-panel__head">
+                  <div>
+                    <div class="brushflow-panel__title-row">
+                      <span class="text-subtitle-1 font-weight-medium">直传台账</span>
+                      <VChip size="x-small" variant="tonal">{{ uploadRows.length }}</VChip>
+                    </div>
+                    <div class="text-body-2 text-medium-emphasis">哪些影片被拒、哪些已上传 115，按精判时间倒序</div>
+                  </div>
+                  <div class="brushflow-task-head__actions">
+                    <VBtnToggle :model-value="uploadFilter" mandatory color="primary" density="compact" @update:model-value="value => uploadFilter = value">
+                      <VBtn value="all">全部</VBtn>
+                      <VBtn value="done">已上传</VBtn>
+                      <VBtn value="copying">上传中</VBtn>
+                      <VBtn value="review">被拒/待定</VBtn>
+                    </VBtnToggle>
+                    <VBtn icon="mdi-refresh" variant="text" :loading="uploadLoading" @click="loadUploadRecords" />
+                  </div>
+                </header>
+                <VAlert v-if="uploadError" type="error" variant="tonal" density="compact">{{ uploadError }}</VAlert>
+                <VDataTable :headers="uploadHeaders" :items="uploadRows" :loading="uploadLoading" :items-per-page="-1" hide-default-footer density="comfortable">
+                  <template #item.ts="{ item }">{{ item.ts ? formatDateTime(item.ts * 1000) : '-' }}</template>
+                  <template #item.name="{ item }">
+                    <div class="torrent-title-cell">
+                      <strong>{{ item.title || item.name || '未知' }}</strong>
+                      <span>{{ item.name }}</span>
+                    </div>
+                  </template>
+                  <template #item.status="{ item }">
+                    <VChip size="small" :color="uploadStateColor(item)" variant="tonal">{{ uploadStateText(item) }}</VChip>
+                  </template>
+                  <template #item.reason="{ item }">{{ item.reason || item.title || '-' }}</template>
+                  <template #item.target_name="{ item }">{{ item.target_name || item.dst_dir || '-' }}</template>
+                  <template #no-data>
+                    <div class="brushflow-table-empty">暂无直传台账记录</div>
+                  </template>
+                </VDataTable>
+              </VSheet>
             </VWindowItem>
           </VWindow>
         </main>
