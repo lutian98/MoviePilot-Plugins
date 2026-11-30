@@ -224,7 +224,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.2"
+    plugin_version = "0.5.3"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -1714,6 +1714,7 @@ class Brush2Pan(_PluginBase):
             return
         all_torrent_tasks = self._load_all_torrent_tasks()
         subscribe_titles = self.__get_subscribe_titles()
+        self._sync_runtime_settings_from_data()
         random_rejected: List[Any] = []
         self.__brush_site_torrents(
             site=site,
@@ -1853,12 +1854,23 @@ class Brush2Pan(_PluginBase):
         self.__send_add_message(torrent)
         return torrent_task
 
+    def _sync_runtime_settings_from_data(self) -> None:
+        """从持久化数据刷新运行期设置，避免多 worker 下 API 更新后调度进程仍用旧配置。"""
+        for attr, key in (("_random_cfg", "random_cfg"), ("_prefilter_cfg", "prefilter_cfg"), ("_upload_cfg", "upload_cfg")):
+            try:
+                value = self.get_data(key)
+            except Exception:
+                value = None
+            if isinstance(value, dict) and value:
+                setattr(self, attr, value)
+
     def __random_fallback(self, task: BrushTaskConfig, site: Any,
                           torrent_tasks: Dict[str, dict], all_torrent_tasks: Dict[str, dict],
                           report: dict, random_rejected: List[Any]) -> None:
         """一轮无符合项且下载器空闲时，从本轮预筛拒绝池随机补 1 个；池不跨轮。"""
         if report.get("added_count") or not random_rejected:
             return
+        self._sync_runtime_settings_from_data()
         if not self._random_cfg.get("enabled", True):
             return
         # A + 百分比预留槽：全局并发仍为 N，预留 ceil(N*percent%) 给预筛通过的合适影片；
