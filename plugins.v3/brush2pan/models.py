@@ -176,11 +176,7 @@ class BrushTaskStatePayload(BaseModel):
     enabled: bool
 
 
-class BrushFlowSettingsPayload(BaseModel):
-    pass
-
-
-class Brush2PanSettingsPayload(BrushFlowSettingsPayload):
+class Brush2PanSettingsPayload(BaseModel):
     """
     刷流插件全局设置请求模型
     """
@@ -246,3 +242,7 @@ class Brush2PanSettingsPayload(BrushFlowSettingsPayload):
         if self.global_proxy_delete and not self.global_delete_size_range:
             raise ValueError("启用全局动态删种时必须设置动态删种阈值")
         return self
+
+
+# 兼容旧导入名
+BrushFlowSettingsPayload = Brush2PanSettingsPayload
