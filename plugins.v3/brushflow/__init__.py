@@ -224,7 +224,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.4.14"
+    plugin_version = "0.4.15"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brushflow_"
@@ -473,6 +473,13 @@ class BrushFlow(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "直传台账（筛选/分页/汇总）",
+            },
+            {
+                "path": "/migration/export",
+                "endpoint": self.export_migration,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "导出插件配置/任务/台账供 ID 迁移",
             },
             {
                 "path": "/upload/retry",
@@ -758,6 +765,38 @@ class BrushFlow(_PluginBase):
             "page_size": page_size,
             "counts": counts,
             "options": options,
+        })
+
+    def export_migration(self) -> schemas.Response:
+        """导出当前插件全部配置与持久化数据到容器 /tmp，供改名迁移导入。"""
+        import os
+        payload = {"config": self._current_config(), "data": {}}
+        for task_id in list(getattr(self, "_task_configs", {}).keys()):
+            for name in self.TASK_DATA_NAMES:
+                try:
+                    value = self._get_task_data(task_id, name)
+                except Exception:
+                    value = None
+                if value not in (None, {}, []):
+                    payload["data"][f"task.{task_id}.{name}"] = value
+        for key in ("upload_cfg", "prefilter_cfg", "random_cfg", "upload_state_v2",
+                    "upload_policy_ver", "task_data_schema_version",
+                    "statistic", "torrents", "archived", "unmanaged"):
+            try:
+                value = self.get_data(key)
+            except Exception:
+                value = None
+            if value is not None:
+                payload["data"][key] = value
+        path = "/tmp/brushflow_migration.json"
+        text = json.dumps(payload, ensure_ascii=False)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return schemas.Response(success=True, data={
+            "path": path,
+            "bytes": len(text.encode("utf-8")),
+            "keys": len(payload["data"]),
+            "tasks": len(payload["config"].get("tasks") or []),
         })
 
     def get_upload_selftest(self) -> schemas.Response:
