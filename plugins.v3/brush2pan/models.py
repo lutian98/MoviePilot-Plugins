@@ -176,7 +176,7 @@ class BrushTaskStatePayload(BaseModel):
     enabled: bool
 
 
-class BrushFlowSettingsPayload(BaseModel):
+class Brush2PanSettingsPayload(BaseModel):
     """
     刷流插件全局设置请求模型
     """
