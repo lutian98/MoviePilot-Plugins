@@ -492,7 +492,7 @@ defineExpose({ loadStatus, refreshAll, loading, saving })
               </span>
               <span>{{ task.site_name }} · {{ task.downloader }}</span>
               <span class="brushflow-task-item__meta">
-                <span>{{ task.statistic.active || 0 }} 个活跃种子</span>
+                <span>{{ task.statistic.downloading || 0 }} 下载中 · {{ task.statistic.active || 0 }} 活跃</span>
                 <span>{{ task.next_run_at ? formatDateTime(task.next_run_at) : '暂无计划' }}</span>
               </span>
             </button>
@@ -564,7 +564,7 @@ defineExpose({ loadStatus, refreshAll, loading, saving })
                 <VSheet class="brushflow-stat app-surface-static">
                   <span>活跃种子</span>
                   <strong>{{ selectedTask.statistic.active || 0 }}</strong>
-                  <small>{{ selectedTask.statistic.unarchived || 0 }} 个待归档</small>
+                  <small>其中下载中 {{ selectedTask.statistic.downloading || 0 }} · {{ selectedTask.statistic.unarchived || 0 }} 个待归档</small>
                 </VSheet>
                 <VSheet class="brushflow-stat app-surface-static">
                   <span>累计上传 / 下载</span>
