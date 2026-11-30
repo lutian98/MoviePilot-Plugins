@@ -18,7 +18,7 @@ onMounted(() => {
   <BrushFlowWorkbench
     :api="api"
     plugin-id="BrushFlow"
-    initial-tab="uploads"
+    initial-tab="overview"
     show-close
     compact
     @close="$emit('close')"
