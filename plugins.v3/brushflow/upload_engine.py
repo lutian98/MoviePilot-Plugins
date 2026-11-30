@@ -39,11 +39,13 @@ BAD_GENRE_IDS = {27: "恐怖", 53: "惊悚"}
 IMDB_DATASET_URL = "https://datasets.imdbws.com/title.basics.tsv.gz"
 IMDB_MAX_AGE_DAYS = 7
 AUDIO_BAD = re.compile(r"(?i)(truehd|dts)")
+HARD_SUB_RE = re.compile(r"(?i)(硬字幕|硬sub|hardsub|内嵌中字|内嵌字幕)")
+CHS_CLUE_RE = re.compile(r"(?i)(中字|简中|繁中|中英|国配|国语|双语|中文)")
 RETRY_DELAYS = (300, 900, 3600)
 MAX_RETRY = 3
 COPY_TIMEOUT = 7200
 # 规则版本：变更后自动重评历史 review 条目（v2=音轨改为只排 TrueHD/DTS，default 轨判定）
-POLICY_VER = 4
+POLICY_VER = 5
 # token 化的标记识别：按分隔符切 token，避免 "dd"/"dv" 子串误伤片名（Hidden.Figures → Hi）
 TOKEN_SPLIT_RE = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff]+")
 MARKER_TOKENS = {
@@ -144,6 +146,7 @@ class UploadEngine:
         self._downloader_helper = DownloaderHelper()
         self._tmdb_key = str(cfg.get("tmdb_key") or getattr(settings, "TMDB_API_KEY", "") or "")
         self._require_chs = bool(cfg.get("require_chs", True))
+        self._accept_hardcoded_subs = bool(cfg.get("accept_hardcoded_subs", True))
         try:
             self._since = float(cfg.get("since") or 0)
         except Exception:
@@ -1018,6 +1021,21 @@ class UploadEngine:
                     self.save_data("state_v2", state)
         self.save_data("state_v2", state)
 
+    def _site_description(self, h: str) -> str:
+        """从 BrushFlow 任务记录里取站点种子描述（QB 本身通常不存 description）。"""
+        try:
+            tasks = self._host._load_all_torrent_tasks()
+            rec = tasks.get(h) or {}
+            return str(rec.get("description") or "")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _hardcoded_chs_clue(text: str) -> bool:
+        """硬字幕无法作为字幕流检测；用站点描述里的「硬字幕+中文线索」兜底。"""
+        t = text or ""
+        return bool(HARD_SUB_RE.search(t) and CHS_CLUE_RE.search(t))
+
     @staticmethod
     def _site_of_torrent(t) -> str:
         """从 QB 标签「刷流-站点名」解析站点名。"""
@@ -1196,6 +1214,10 @@ class UploadEngine:
         chs_meta = {"tmdb_lang": tmdb.get("original_language"),
                     "tmdb_title": tmdb.get("title") or tmdb.get("name")}
         chs_ok, chs_reason = (True, "未检查") if not self._require_chs else self._has_chs_cached(video, files, chs_meta)
+        if self._require_chs and not chs_ok and self._accept_hardcoded_subs:
+            clue_text = f"{name} {self._site_description(h)}"
+            if self._hardcoded_chs_clue(clue_text):
+                chs_ok, chs_reason = True, "硬字幕线索（站点描述含硬字幕+中文）"
         if self._require_chs and not chs_ok and "执行失败" in chs_reason:
             self._schedule_retry(state, h, name, f"中字检测失败: {chs_reason}")
             self.save_data("state_v2", state)
