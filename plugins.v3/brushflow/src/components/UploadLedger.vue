@@ -180,13 +180,13 @@ onUnmounted(() => {
         <VCardText class="ledger-detail">
           <div><span>影片</span><strong>{{ current.title || current.name }}</strong></div>
           <div><span>原始种子</span><strong class="mono">{{ current.name }}</strong></div>
-          <div><span>状态</span><VChip size="small" :color="statusColor(current.status)" variant="tonal">{{ statusText(current.status) }}</VChip></div>
+          <div><span>状态</span><VChip size="small" :color="statusColor(current.status)" variant="tonal" style="width: fit-content">{{ statusText(current.status) }}</VChip></div>
           <div><span>站点 / 分辨率</span><strong>{{ current.site || '-' }} / {{ current.resolution || '-' }}</strong></div>
           <div><span>大小 / 尝试次数</span><strong>{{ current.size ? formatBytes(current.size) : '-' }} / {{ current.attempts || 0 }}</strong></div>
           <div><span>拒绝原因</span><strong>{{ current.reason || '-' }}</strong></div>
           <div><span>TMDB / 年份</span><strong>{{ current.tmdb || '-' }} / {{ current.year || '-' }}</strong></div>
           <div><span>音轨判定</span><strong>{{ current.audio || '-' }}</strong></div>
-          <div><span>115 目标</span><strong class="mono">{{ current.dst_dir }}/{{ current.target_name }}</strong></div>
+          <div><span>115 目标</span><strong class="mono">{{ current.dst_dir && current.target_name ? `${current.dst_dir}/${current.target_name}` : '-' }}</strong></div>
           <div><span>hash</span><strong class="mono">{{ current.hash }}</strong></div>
         </VCardText>
         <VCardActions>
