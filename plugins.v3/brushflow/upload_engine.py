@@ -1268,6 +1268,10 @@ class UploadEngine:
             self.save_data("state_v2", state)
             return
         existing = self._copy_task_of(src, dst_dir)
+        if existing and existing.get("status") == "Completed":
+            # 目标文件已在上面确认不存在；旧的 Completed 任务不能再次阻塞重试。
+            logger.info("刷流直传：旧复制任务已完成但目标不存在，忽略并重新复制")
+            existing = None
         if existing and existing.get("status") != "Failed":
             rec["copy_started"] = time.time()
             state[h] = rec
@@ -1325,6 +1329,16 @@ class UploadEngine:
             if status == "Failed":
                 return "error", f"复制任务失败: {task.get('errors') or '未知'}"
             if status == "Completed":
+                # CD2 任务显示完成但目标文件不在（被外部移动/删除/缓存异常）：
+                # 超过 10 分钟仍不存在则不再傻等，进入重试并重新复制。
+                try:
+                    from datetime import datetime
+                    end_text = str(task.get("endTime") or "").replace("Z", "+00:00")
+                    end_ts = datetime.fromisoformat(end_text).timestamp() if end_text else 0
+                except Exception:
+                    end_ts = 0
+                if end_ts and time.time() - end_ts > 600:
+                    return "error", "CD2 复制任务已完成但目标文件不存在（疑似被外部移动/删除）"
                 try:
                     up = int(task.get("uploadedBytes") or 0)
                     total = int(task.get("totalBytes") or 0)
