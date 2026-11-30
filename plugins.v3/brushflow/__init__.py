@@ -224,7 +224,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.4.10"
+    plugin_version = "0.4.11"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brushflow_"
@@ -251,7 +251,7 @@ class BrushFlow(_PluginBase):
         data_random = self.get_data("random_cfg") or {}
         self._upload_cfg = raw_config.get("upload") if isinstance(raw_config.get("upload"), dict) and raw_config.get("upload") else (data_upload if isinstance(data_upload, dict) else {})
         self._prefilter_cfg = raw_config.get("prefilter") if isinstance(raw_config.get("prefilter"), dict) else (data_prefilter if isinstance(data_prefilter, dict) else {"enabled": False})
-        self._random_cfg = raw_config.get("random_fallback") if isinstance(raw_config.get("random_fallback"), dict) else (data_random if isinstance(data_random, dict) else {"enabled": False, "per_round": 1})
+        self._random_cfg = raw_config.get("random_fallback") if isinstance(raw_config.get("random_fallback"), dict) else (data_random if isinstance(data_random, dict) else {"enabled": False, "per_round": 1, "reserve_slots": 3})
         if self._upload_cfg:
             self.save_data("upload_cfg", self._upload_cfg)
         self.save_data("prefilter_cfg", self._prefilter_cfg)
@@ -1763,6 +1763,18 @@ class BrushFlow(_PluginBase):
             return
         if not self._random_cfg.get("enabled", True):
             return
+        # A + 预留槽：全局并发仍为 N，随机兜底最多使用 N-reserve 个槽；其余留给预筛通过的合适影片。
+        try:
+            reserve_slots = max(0, int(self._random_cfg.get("reserve_slots", 3) or 0))
+        except Exception:
+            reserve_slots = 3
+        global_maxdl = getattr(self, "_global_maxdlcount", None)
+        if global_maxdl:
+            random_cap = max(0, int(global_maxdl) - reserve_slots)
+            active_downloading = self.__get_global_downloading_count()
+            if active_downloading >= random_cap:
+                report["reason_counts"][f"随机兜底保留 {reserve_slots} 个合适影片槽位"] += 1
+                return
         passed, reason = self.__evaluate_pre_conditions_for_brush(include_network_conditions=True)
         if not passed:
             report["reason_counts"][f"随机兜底跳过：{reason}"] += 1
