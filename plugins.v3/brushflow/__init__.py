@@ -224,7 +224,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "刷流直传 115（一体版）"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一个插件完成。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.2.3"
+    plugin_version = "6.2.4"
     plugin_author = "jxxghp,InfinityPacer,Seed680,lutian98"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "brushflow_"
@@ -246,9 +246,16 @@ class BrushFlow(_PluginBase):
     def init_plugin(self, config: dict = None) -> None:
         """初始化全局开关、任务配置、运行锁和历史数据迁移"""
         raw_config = config or {}
-        self._upload_cfg = raw_config.get("upload") if isinstance(raw_config.get("upload"), dict) else {}
-        self._prefilter_cfg = raw_config.get("prefilter") if isinstance(raw_config.get("prefilter"), dict) else {"enabled": False}
-        self._random_cfg = raw_config.get("random_fallback") if isinstance(raw_config.get("random_fallback"), dict) else {"enabled": False, "per_round": 1}
+        data_upload = self.get_data("upload_cfg") or {}
+        data_prefilter = self.get_data("prefilter_cfg") or {}
+        data_random = self.get_data("random_cfg") or {}
+        self._upload_cfg = raw_config.get("upload") if isinstance(raw_config.get("upload"), dict) and raw_config.get("upload") else (data_upload if isinstance(data_upload, dict) else {})
+        self._prefilter_cfg = raw_config.get("prefilter") if isinstance(raw_config.get("prefilter"), dict) else (data_prefilter if isinstance(data_prefilter, dict) else {"enabled": False})
+        self._random_cfg = raw_config.get("random_fallback") if isinstance(raw_config.get("random_fallback"), dict) else (data_random if isinstance(data_random, dict) else {"enabled": False, "per_round": 1})
+        if self._upload_cfg:
+            self.save_data("upload_cfg", self._upload_cfg)
+        self.save_data("prefilter_cfg", self._prefilter_cfg)
+        self.save_data("random_cfg", self._random_cfg)
         self._random_rejected: List[Any] = []
         self._task_context = threading.local()
         self._task_locks: Dict[str, threading.Lock] = {}
@@ -620,6 +627,9 @@ class BrushFlow(_PluginBase):
             self._prefilter_cfg.update(payload.get("prefilter") or {})
         if isinstance(payload.get("random_fallback"), dict):
             self._random_cfg.update(payload.get("random_fallback") or {})
+        self.save_data("upload_cfg", self._upload_cfg)
+        self.save_data("prefilter_cfg", self._prefilter_cfg)
+        self.save_data("random_cfg", self._random_cfg)
         self._upload_engine = UploadEngine(self, self._upload_cfg)
         self._save_config()
         self._refresh_scheduler()
