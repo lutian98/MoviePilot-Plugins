@@ -224,7 +224,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.4.6"
+    plugin_version = "0.4.7"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brushflow_"
@@ -634,7 +634,7 @@ class BrushFlow(_PluginBase):
         else:
             allowed = {
                 "enabled", "dry_run", "cd2_grpc", "cd2_token", "dest_root", "src_prefix",
-                "save_path", "min_size_mb", "tmdb_key", "require_chs", "imdb_adult_check", "since",
+                "save_path", "min_size_mb", "min_runtime_min", "tmdb_key", "require_chs", "imdb_adult_check", "since",
             }
             self._upload_cfg.update({k: v for k, v in payload.items() if k in allowed})
         if isinstance(payload.get("prefilter"), dict):
