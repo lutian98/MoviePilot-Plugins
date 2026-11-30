@@ -224,7 +224,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.4.1"
+    plugin_version = "0.4.2"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brushflow_"
@@ -348,7 +348,15 @@ class BrushFlow(_PluginBase):
                 "section": "organize",
                 "permission": "manage",
                 "order": 45,
-            }
+            },
+            {
+                "nav_key": "ledger",
+                "title": "直传台账",
+                "icon": "mdi-clipboard-text-clock-outline",
+                "section": "organize",
+                "permission": "manage",
+                "order": 46,
+            },
         ]
 
     def get_api(self) -> List[Dict[str, Any]]:
@@ -458,6 +466,13 @@ class BrushFlow(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "直传上传台账",
+            },
+            {
+                "path": "/upload/ledger",
+                "endpoint": self.get_upload_ledger,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "直传台账（筛选/分页/汇总）",
             },
             {
                 "path": "/upload/retry",
@@ -650,6 +665,98 @@ class BrushFlow(_PluginBase):
         old = state.pop(target)
         engine.save_data("state_v2", state)
         return schemas.Response(success=True, data={"removed": old})
+
+    def get_upload_ledger(
+        self,
+        status: str = Query("", description="done/copying/review/retry/planned"),
+        site: str = Query("", description="站点名"),
+        resolution: str = Query("", description="720p/1080p/2160p"),
+        keyword: str = Query("", description="片名/种子/原因关键字"),
+        page: int = Query(1, ge=1),
+        page_size: int = Query(50, ge=1, le=200),
+    ) -> schemas.Response:
+        """独立直传台账：服务端筛选、分页、状态汇总和筛选项。"""
+        engine = getattr(self, "_upload_engine", None)
+        if not engine:
+            return schemas.Response(success=False, message="上传引擎未初始化")
+        state = engine.get_data("state_v2") or {}
+        rows = []
+        for h, rec in state.items():
+            if not isinstance(rec, dict):
+                continue
+            meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+            row = {
+                "hash": h,
+                "name": rec.get("name") or "",
+                "title": rec.get("title") or meta.get("title") or meta.get("cn") or "",
+                "status": rec.get("status") or "",
+                "reason": rec.get("reason") or "",
+                "site": rec.get("site") or "",
+                "resolution": rec.get("resolution") or meta.get("resolution") or "",
+                "size": int(rec.get("size") or 0),
+                "tmdb": rec.get("tmdb"),
+                "year": rec.get("year"),
+                "target_name": rec.get("target_name") or "",
+                "dst_dir": rec.get("dst_dir") or "",
+                "attempts": rec.get("attempts") or 0,
+                "created_at": rec.get("created_at") or rec.get("ts"),
+                "uploaded_at": rec.get("uploaded_at") or rec.get("finished"),
+                "audio": rec.get("audio") or "",
+            }
+            rows.append(row)
+        rows.sort(key=lambda item: item.get("created_at") or 0, reverse=True)
+        # 汇总在筛选之前算，保证顶部数字始终是全量口径。
+        today_start = None
+        try:
+            from datetime import datetime
+            today_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        except Exception:
+            pass
+
+        def _is_counted(item, name):
+            st = item.get("status")
+            if name == "copying":
+                return st in ("copying", "planned", "uploading")
+            if name == "review":
+                return st == "review"
+            return st == name
+
+        counts = {
+            "all": len(rows),
+            "done": sum(1 for item in rows if _is_counted(item, "done")),
+            "copying": sum(1 for item in rows if _is_counted(item, "copying")),
+            "review": sum(1 for item in rows if _is_counted(item, "review")),
+            "retry": sum(1 for item in rows if _is_counted(item, "retry")),
+            "today": sum(1 for item in rows if today_start and float(item.get("created_at") or 0) >= today_start),
+        }
+        options = {
+            "sites": sorted({item["site"] for item in rows if item.get("site")}),
+            "resolutions": sorted({item["resolution"] for item in rows if item.get("resolution")}, reverse=True),
+        }
+        filtered = rows
+        if status:
+            filtered = [item for item in filtered if _is_counted(item, status)]
+        if site:
+            filtered = [item for item in filtered if item.get("site") == site]
+        if resolution:
+            filtered = [item for item in filtered if item.get("resolution") == resolution]
+        if keyword:
+            kw = keyword.strip().lower()
+            filtered = [
+                item for item in filtered
+                if kw in f"{item.get('name','')} {item.get('title','')} {item.get('reason','')}".lower()
+            ]
+        total = len(filtered)
+        start = (page - 1) * page_size
+        items = filtered[start:start + page_size]
+        return schemas.Response(success=True, data={
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "counts": counts,
+            "options": options,
+        })
 
     def get_upload_selftest(self) -> schemas.Response:
         """检查上传引擎的 CD2 grpcurl/Token/挂载点。"""
