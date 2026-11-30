@@ -41,7 +41,7 @@ from app.schemas.types import EventType
 from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
 
-from .models import BrushFlowSettingsPayload, BrushTaskPayload, BrushTaskStatePayload
+from .models import Brush2PanSettingsPayload, BrushTaskPayload, BrushTaskStatePayload
 from .upload_engine import UploadEngine
 
 
@@ -224,7 +224,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.1"
+    plugin_version = "0.5.2"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -613,7 +613,7 @@ class Brush2Pan(_PluginBase):
         """返回全局设置、任务摘要和前端可选项"""
         return schemas.Response(success=True, data=self._build_status_data())
 
-    def update_settings(self, payload: BrushFlowSettingsPayload) -> schemas.Response:
+    def update_settings(self, payload: Brush2PanSettingsPayload) -> schemas.Response:
         """更新插件全局开关并刷新宿主任务调度"""
         global_dynamic_delete_was_enabled = self._global_dynamic_delete_enabled()
         self._enabled = payload.enabled
@@ -1048,7 +1048,7 @@ class Brush2Pan(_PluginBase):
     def _validate_global_dynamic_delete_config(enabled: Any, size_range: Any) -> Tuple[bool, Optional[str]]:
         """复用设置模型校验持久化或迁移得到的全局动态删种配置。"""
         try:
-            payload = BrushFlowSettingsPayload.model_validate(
+            payload = Brush2PanSettingsPayload.model_validate(
                 {
                     "global_proxy_delete": enabled,
                     "global_delete_size_range": size_range,
