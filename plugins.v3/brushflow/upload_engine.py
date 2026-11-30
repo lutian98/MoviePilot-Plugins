@@ -43,7 +43,7 @@ RETRY_DELAYS = (300, 900, 3600)
 MAX_RETRY = 3
 COPY_TIMEOUT = 7200
 # 规则版本：变更后自动重评历史 review 条目（v2=音轨改为只排 TrueHD/DTS，default 轨判定）
-POLICY_VER = 3
+POLICY_VER = 4
 # token 化的标记识别：按分隔符切 token，避免 "dd"/"dv" 子串误伤片名（Hidden.Figures → Hi）
 TOKEN_SPLIT_RE = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff]+")
 MARKER_TOKENS = {
@@ -132,6 +132,10 @@ class UploadEngine:
             self._min_size_mb = int(cfg.get("min_size_mb") or 300)
         except Exception:
             self._min_size_mb = 300
+        try:
+            self._min_runtime_min = int(cfg.get("min_runtime_min") or 60)
+        except Exception:
+            self._min_runtime_min = 60
         self._imdb_enabled = bool(cfg.get("imdb_adult_check", True))
         self._imdb_lock = threading.Lock()
         self._probe_cache = {}
@@ -1162,9 +1166,24 @@ class UploadEngine:
             self._schedule_retry(state, h, name, imdb_reason)
             self.save_data("state_v2", state)
             return
-        # TMDB 匹配校验：实际时长 vs TMDB runtime（电影）
+        # 短片硬拒：TMDB 时长或实际时长低于最低电影时长
         tmdb_runtime = (genre_detail or {}).get("runtime")
         duration = self._media_duration(video)
+        actual_min = (duration / 60.0) if duration else None
+        if self._min_runtime_min:
+            too_short = []
+            if tmdb_runtime and float(tmdb_runtime) < self._min_runtime_min:
+                too_short.append(f"TMDB {float(tmdb_runtime):.0f}")
+            if actual_min and actual_min < self._min_runtime_min:
+                too_short.append(f"实际 {actual_min:.0f}")
+            if too_short:
+                reason = f"短片（{'/'.join(too_short)} 分钟 < {self._min_runtime_min} 分钟）"
+                state[h] = {"status": "review", "name": name, "reason": reason,
+                            "meta": meta, "tmdb": tmdb.get("id"), "ts": time.time()}
+                logger.info(f"刷流直传：REJECT {name} → {reason}")
+                self.save_data("state_v2", state)
+                return
+        # TMDB 匹配校验：实际时长 vs TMDB runtime（电影）
         if tmdb_runtime and duration:
             diff_min = abs(duration / 60.0 - float(tmdb_runtime))
             if diff_min > 5:
@@ -1339,9 +1358,12 @@ class UploadEngine:
         tmdb = self._tmdb_search(meta["cn"] or meta["title"], meta["year"], meta["is_tv"],
                                 extra_variants=meta.get("variants"))
         if tmdb:
-            ok, reason, _ = self._genre_check(tmdb, meta["is_tv"])
+            ok, reason, detail = self._genre_check(tmdb, meta["is_tv"])
             if not ok:
                 return False, reason
+            runtime = (detail or {}).get("runtime")
+            if runtime and self._min_runtime_min and float(runtime) < self._min_runtime_min:
+                return False, f"短片（TMDB {float(runtime):.0f} 分钟 < {self._min_runtime_min} 分钟）"
         # 中字不确定：宽松放行，下载后 _has_chs 精判
         return True, ""
 
