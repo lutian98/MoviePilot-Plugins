@@ -492,7 +492,7 @@ defineExpose({ loadStatus, refreshAll, loading, saving })
               </span>
               <span>{{ task.site_name }} · {{ task.downloader }}</span>
               <span class="brushflow-task-item__meta">
-                <span>{{ task.statistic.active || 0 }} 个种子</span>
+                <span>{{ task.statistic.active || 0 }} 个活跃种子</span>
                 <span>{{ task.next_run_at ? formatDateTime(task.next_run_at) : '暂无计划' }}</span>
               </span>
             </button>
