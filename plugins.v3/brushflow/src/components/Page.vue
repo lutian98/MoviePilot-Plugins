@@ -12,6 +12,7 @@ defineEmits(['action', 'close'])
   <BrushFlowWorkbench
     :api="api"
     plugin-id="BrushFlow"
+    initial-tab="uploads"
     show-close
     compact
     @action="$emit('action')"
