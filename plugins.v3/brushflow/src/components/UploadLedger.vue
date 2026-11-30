@@ -224,6 +224,7 @@ onUnmounted(() => {
 .ledger-detail > div { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: 10px; align-items: start; }
 .ledger-detail span { color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity)); font-size: .82rem; }
 .ledger-detail strong { font-weight: 500; overflow-wrap: anywhere; }
+.ledger-detail :deep(.v-chip) { justify-self: start; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .78rem; }
 @media (max-width: 900px) { .ledger-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 </style>
