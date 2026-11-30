@@ -1005,6 +1005,7 @@ class UploadEngine:
                 if self._since and float(getattr(t, "added_on", 0) or 0) < self._since:
                     continue
                 self._process_torrent(t, state, client)
+                self._enrich_record(state.get(getattr(t, "hash", "")), t)
             except Exception as e:  # noqa: BLE001
                 h = getattr(t, "hash", "")
                 logger.warning(f"刷流直传：处理种子异常 {getattr(t,'name','')}: {e}")
@@ -1012,6 +1013,35 @@ class UploadEngine:
                     self._schedule_retry(state, h, getattr(t, "name", ""), f"处理异常: {e}")
                     self.save_data("state_v2", state)
         self.save_data("state_v2", state)
+
+    @staticmethod
+    def _site_of_torrent(t) -> str:
+        """从 QB 标签「刷流-站点名」解析站点名。"""
+        tags = str(getattr(t, "tags", "") or "")
+        m = re.search(r"刷流-([^,]+)", tags)
+        return m.group(1).strip() if m else ""
+
+    def _enrich_record(self, rec: dict, t) -> None:
+        """为台账补齐站点/分辨率/体积/时间等展示字段，不改变判定状态。"""
+        if not isinstance(rec, dict):
+            return
+        name = rec.get("name") or getattr(t, "name", "") or ""
+        meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else None
+        if not meta:
+            try:
+                meta = self._parse_release(name)
+            except Exception:
+                meta = {}
+        rec.setdefault("site", self._site_of_torrent(t))
+        rec.setdefault("resolution", (meta or {}).get("resolution") or "")
+        if not rec.get("size"):
+            try:
+                rec["size"] = int(getattr(t, "size", 0) or 0)
+            except Exception:
+                rec["size"] = 0
+        rec.setdefault("created_at", rec.get("ts"))
+        if rec.get("status") == "done" and not rec.get("uploaded_at"):
+            rec["uploaded_at"] = rec.get("finished") or rec.get("ts")
 
     def _process_torrent(self, t, state: dict, client) -> None:
         save_path = getattr(t, "save_path", "") or ""
