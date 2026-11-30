@@ -1,1691 +1,3660 @@
-# -*- coding: utf-8 -*-
-"""
-刷流直传 115（Brush2Pan）
-
-刷流（BrushFlow）下载完成的影片，按口径识别/筛选后，通过 CD2 gRPC 的 CopyFile
-把本地文件直接上传到 115 固定目录，并按 TMDB 名称重命名（MP 风格）。
-
-- 不上传剧集、不收蓝光原盘（BDMV/m2ts/ISO）
-- 只收 1080p / 2160p
-- 排除 5.1 声道（只排 5.1，7.1/Atmos 等放行）
-- 上传由 CD2 服务端完成（读取 /Unraid 本地文件 → /115），不经过本插件搬运
-- dry_run 默认开启，只出清单不复制
-
-依赖：MP 自带 requests / qbittorrent-api；grpcurl 二进制首次运行时下载到插件数据目录。
-"""
-from __future__ import annotations
-
+import base64
+import copy
+import hashlib
 import json
-import os
+import random
 import re
-import shutil
-import subprocess
-import gzip
 import threading
-import tarfile
 import time
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+import uuid
+from collections import Counter
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
+from zoneinfo import ZoneInfo
 
-import requests
+from apscheduler.triggers.cron import CronTrigger
+from fastapi import Body, Query
+from torrentool.api import Torrent
 
+from app import schemas
+from app.api.endpoints.plugin import register_plugin_api
+from app.chain.download import DownloadChain
+from app.chain.torrents import TorrentsChain
 from app.sdk.config import settings
-from app.sdk.logging import logger
-from app.sdk.plugin import _PluginBase
+from app.sdk.media import MediaInfo
+from app.sdk.events import Event, eventmanager
+from app.sdk.media import MetaInfo
+from app.db.oper.site import SiteOper
+from app.db.oper.subscribe import SubscribeOper
 from app.sdk.services import DownloaderHelper
+from app.sdk.network import SitesHelper
+from app.runtime.thread import ThreadHelper
+from app.sdk.logging import logger
+from app.modules.qbittorrent import Qbittorrent
+from app.modules.transmission import Transmission
+from app.plugins import _PluginBase
+from app.scheduler import Scheduler
+from app.schemas import MediaType, NotificationType, ServiceInfo, TorrentInfo
+from app.schemas.types import EventType
+from app.sdk.network import RequestUtils
+from app.sdk.utilities import StringUtils
 
-VIDEO_EXT = {".mkv", ".mp4", ".avi", ".ts", ".mov", ".wmv", ".flv", ".webm", ".m2ts", ".iso"}
-BAD_GENRE_IDS = {27: "恐怖", 53: "惊悚"}
-IMDB_DATASET_URL = "https://datasets.imdbws.com/title.basics.tsv.gz"
-IMDB_MAX_AGE_DAYS = 7
-AUDIO_BAD = re.compile(r"(?i)(truehd|dts)")
-RETRY_DELAYS = (300, 900, 3600)
-MAX_RETRY = 3
-COPY_TIMEOUT = 7200
-# 规则版本：变更后自动重评历史 review 条目（v2=音轨改为只排 TrueHD/DTS，default 轨判定）
-POLICY_VER = 3
-# token 化的标记识别：按分隔符切 token，避免 "dd"/"dv" 子串误伤片名（Hidden.Figures → Hi）
-TOKEN_SPLIT_RE = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff]+")
-MARKER_TOKENS = {
-    "2160p", "1080p", "720p", "480p", "4k", "uhd", "hdr", "hdr10", "hdr10plus",
-    "dovi", "dv", "webdl", "web", "webrip", "web-dl", "bluray", "blu", "ray",
-    "hdtv", "remux", "hevc", "avc", "x264", "x265", "h264", "h265",
-    "aac", "ddp", "dd", "atmos", "truehd", "dts", "dtshd", "dtsma", "flac",
-    "10bit", "8bit", "repack", "proper", "extended", "unrated", "complete",
-    "bd", "bdrip", "brrip", "dvdrip", "hdr10p", "dvhe", "dvhe",
+from .models import Brush2PanSettingsPayload, BrushTaskPayload, BrushTaskStatePayload
+from .upload_engine import UploadEngine
+
+
+TASK_CONFIG_FIELDS = (
+    "enabled",
+    "notify",
+    "site_id",
+    "downloader",
+    "brush_interval",
+    "check_interval",
+    "cron",
+    "active_time_range",
+    "site_ratio_control",
+    "site_ratio_target",
+    "disksize",
+    "maxupspeed",
+    "maxdlspeed",
+    "maxdlcount",
+    "freeleech",
+    "hr",
+    "include",
+    "exclude",
+    "size",
+    "seeder",
+    "timezone_offset",
+    "pubtime",
+    "seed_time",
+    "hr_seed_time",
+    "seed_ratio",
+    "seed_size",
+    "download_time",
+    "seed_avgspeed",
+    "seed_inactivetime",
+    "delete_size_range",
+    "up_speed",
+    "dl_speed",
+    "auto_archive_days",
+    "save_path",
+    "delete_except_tags",
+    "except_subscribe",
+    "proxy_delete",
+    "del_no_free",
+    "qb_category",
+    "site_hr_active",
+    "site_skip_tips",
+    "rss_support",
+    "tag",
+)
+
+LEGACY_SITE_OVERRIDE_FIELDS = {
+    "freeleech",
+    "hr",
+    "include",
+    "exclude",
+    "size",
+    "seeder",
+    "timezone_offset",
+    "pubtime",
+    "seed_time",
+    "hr_seed_time",
+    "seed_ratio",
+    "seed_size",
+    "download_time",
+    "seed_avgspeed",
+    "seed_inactivetime",
+    "save_path",
+    "proxy_delete",
+    "qb_category",
+    "site_hr_active",
+    "site_skip_tips",
+    "del_no_free",
+    "rss_support",
 }
-AUX_TOKENS = {"sample", "samples", "trailer", "trailers", "featurette",
-              "featurettes", "extra", "extras", "bonus", "teaser", "teasers",
-              "花絮", "预告", "样片"}
-RES_TOKENS = {"2160p", "1080p", "720p", "480p", "4k"}
-STRIP_TITLE_TOKENS = {"usa", "cc", "2in1", "hybrid", "remastered", "uncut", "imax",
-                      "dubbed", "subbed", "dual", "multi", "2audios", "hc"}
-EP_TOKEN_RE = re.compile(r"(?i)^s(\d{2,3})(e\d{1,3})?$")
-YEAR_RE = re.compile(r"(?<![0-9])((?:19|20)\d{2})(?![0-9])")
-def _tokens(name: str) -> list:
-    return [t for t in TOKEN_SPLIT_RE.split(name or "") if t]
 
+GLOBAL_LIMIT_FIELDS = (
+    "global_disksize",
+    "global_maxdlcount",
+    "global_maxupspeed",
+    "global_maxdlspeed",
+)
 
-def _is_marker_token(tok: str) -> bool:
-    t = tok.lower()
-    if t in MARKER_TOKENS:
-        return True
-    if re.match(r"^(x|h)26[45]$", t):
-        return True
-    if re.match(r"^(ddp?|aac|dts|flac)(\d(?:\.\d)?)?$", t):
-        return True
-    return False
-
-
-def _is_aux(name: str) -> bool:
-    parts = [p.lower() for p in _tokens(name)]
-    if any(p in AUX_TOKENS for p in parts):
-        return True
-    low = " ".join(parts)
-    if "behind the scenes" in low or "behind scenes" in low:
-        return True
-    return False
-
-
-def _is_disc(name: str) -> bool:
-    low = (name or "").lower()
-    if low.endswith(".m2ts") or low.endswith(".iso"):
-        return True
-    if "/bdmv/" in low or low.startswith("bdmv/") or "bdmv" in [t.lower() for t in _tokens(name)]:
-        return True
-    return False
-
-
-GRPCURL_VERSION = "1.9.1"
-GRPCURL_URL = (
-    f"https://github.com/fullstorydev/grpcurl/releases/download/v{GRPCURL_VERSION}/"
-    f"grpcurl_{GRPCURL_VERSION}_linux_x86_64.tar.gz"
+GLOBAL_DYNAMIC_DELETE_FIELDS = (
+    "global_proxy_delete",
+    "global_delete_size_range",
 )
 
 
-class Brush2Pan(_PluginBase):
-    # 插件元数据
-    plugin_name = "刷流直传 115"
-    plugin_desc = "刷流完成的影片按口径筛选后，经 CD2 直传 115 固定目录并按 TMDB 重命名"
-    plugin_icon = "brush2pan.png"
-    plugin_version = "0.3.28"
-    plugin_author = "lutian98"
-    author_url = ""
-    plugin_config_prefix = "brush2pan_"
-    plugin_order = 90
-    auth_level = 1
+class BrushTaskConfig:
+    """
+    单个站点刷流任务的运行配置
+    """
 
-    _enabled: bool = False
-    _dry_run: bool = True
-    _cd2_grpc: str = ""
-    _cd2_token: str = ""
-    _dest_root: str = ""
-    _src_prefix: str = ""
-    _save_prefix: str = "/downloads"
-    _min_size_mb: int = 300
-    _tmdb_key: str = ""
-    _require_chs: bool = True
+    def __init__(self, config: dict):
+        """读取并标准化一项刷流任务配置"""
+        self.id = str(config.get("id") or uuid.uuid4().hex)
+        self.name = str(config.get("name") or "刷流任务").strip()
+        self.enabled = bool(config.get("enabled", True))
+        self.notify = bool(config.get("notify", True))
+        self.site_id = int(config.get("site_id") or 0)
+        self.downloader = str(config.get("downloader") or "").strip()
+        self.brush_interval = max(int(self._parse_number(config.get("brush_interval")) or 10), 1)
+        self.check_interval = max(int(self._parse_number(config.get("check_interval")) or 5), 1)
+        self.cron = self._clean_text(config.get("cron"))
+        self.active_time_range = self._clean_text(config.get("active_time_range"))
+        self.site_ratio_control = bool(config.get("site_ratio_control", False))
+        self.site_ratio_target = self._parse_number(config.get("site_ratio_target"))
+        self.disksize = self._parse_number(config.get("disksize"))
+        self.maxupspeed = self._parse_number(config.get("maxupspeed"))
+        self.maxdlspeed = self._parse_number(config.get("maxdlspeed"))
+        self.maxdlcount = self._parse_number(config.get("maxdlcount"))
+        self.freeleech = config.get("freeleech", "free")
+        self.hr = config.get("hr", "yes")
+        self.include = self._clean_text(config.get("include"))
+        self.exclude = self._clean_text(config.get("exclude"))
+        self.size = self._clean_text(config.get("size"))
+        self.seeder = self._clean_text(config.get("seeder"))
+        self.timezone_offset = float(self._parse_number(config.get("timezone_offset")) or 0)
+        self.pubtime = self._clean_text(config.get("pubtime"))
+        self.seed_time = self._parse_number(config.get("seed_time"))
+        self.hr_seed_time = self._parse_number(config.get("hr_seed_time"))
+        self.seed_ratio = self._parse_number(config.get("seed_ratio"))
+        self.seed_size = self._parse_number(config.get("seed_size"))
+        self.download_time = self._parse_number(config.get("download_time"))
+        self.seed_avgspeed = self._parse_number(config.get("seed_avgspeed"))
+        self.seed_inactivetime = self._parse_number(config.get("seed_inactivetime"))
+        self.delete_size_range = self._clean_text(config.get("delete_size_range"))
+        self.up_speed = self._parse_number(config.get("up_speed"))
+        self.dl_speed = self._parse_number(config.get("dl_speed"))
+        self.auto_archive_days = self._parse_number(config.get("auto_archive_days"))
+        self.save_path = self._clean_text(config.get("save_path"))
+        self.delete_except_tags = self._clean_text(config.get("delete_except_tags"))
+        self.except_subscribe = bool(config.get("except_subscribe", True))
+        self.proxy_delete = bool(config.get("proxy_delete", False))
+        self.del_no_free = bool(config.get("del_no_free", False)) if self.freeleech in {"free", "2xfree"} else False
+        self.qb_category = self._clean_text(config.get("qb_category"))
+        self.site_hr_active = bool(config.get("site_hr_active", False))
+        self.site_skip_tips = bool(config.get("site_skip_tips", False))
+        self.rss_support = bool(config.get("rss_support", False))
+        self.tag = self._clean_text(config.get("tag"))
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._downloader_helper = DownloaderHelper()
+    @property
+    def brush_tag(self) -> str:
+        """返回当前任务在下载器中使用的标签（默认按站点名称生成，保证可读性）"""
+        if self.tag:
+            return self.tag
+        site_name = Brush2Pan._get_site_name(self.site_id) if self.site_id else None
+        return f"刷流-{site_name}" if site_name else f"刷流-{self.id[:8]}"
 
-    # ---------------- 生命周期 ----------------
-    def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
-        cfg = config or self.get_config() or {}
-        self._enabled = bool(cfg.get("enabled", False))
-        self._dry_run = bool(cfg.get("dry_run", True))
-        self._cd2_grpc = str(cfg.get("cd2_grpc") or "")
-        self._cd2_token = str(cfg.get("cd2_token") or "")
-        self._dest_root = str(cfg.get("dest_root") or "/115/媒体/影片").rstrip("/")
-        self._src_prefix = str(cfg.get("src_prefix") or "/Unraid/Media/刷流").rstrip("/")
-        self._save_prefix = str(cfg.get("save_path") or "/downloads/刷流").rstrip("/")
-        try:
-            self._min_size_mb = int(cfg.get("min_size_mb") or 300)
-        except Exception:
-            self._min_size_mb = 300
-        self._imdb_enabled = bool(cfg.get("imdb_adult_check", True))
-        self._imdb_lock = threading.Lock()
-        self._probe_cache = {}
-        self._tmdb_cache = {}
-        if self._imdb_enabled:
-            try:
-                self._imdb_ensure(background=True)
-            except Exception:
-                pass
-        self._tmdb_key = str(cfg.get("tmdb_key") or getattr(settings, "TMDB_API_KEY", "") or "")
-        self._require_chs = bool(cfg.get("require_chs", True))
-        logger.info(f"刷流直传：init enabled={self._enabled} dry_run={self._dry_run} dest={self._dest_root}")
+    @staticmethod
+    def _clean_text(value: Any) -> Optional[str]:
+        """把空白文本标准化为 None"""
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
 
-    def get_state(self) -> bool:
-        return self._enabled
-
-    def get_command(self) -> List[Dict[str, Any]]:
-        return []
-
-    def get_api(self) -> List[Dict[str, Any]]:
-        return [{
-            "path": "/probe",
-            "endpoint": self.api_probe,
-            "methods": ["GET"],
-            "summary": "识别测试",
-            "description": "传入 release 文件名，返回解析/TMDB/命名结果，不复制",
-        }, {
-            "path": "/ui",
-            "endpoint": self.api_ui,
-            "methods": ["GET"],
-            "summary": "设置详情页分页",
-            "description": "设置每页条数与当前页",
-        }, {
-            "path": "/status",
-            "endpoint": self.api_status,
-            "methods": ["GET"],
-            "summary": "刷流种子状态",
-            "description": "返回每个刷流种子的状态与拒绝原因",
-        }, {
-            "path": "/imdbstatus",
-            "endpoint": self.api_imdbstatus,
-            "methods": ["GET"],
-            "summary": "IMDb 成人过滤状态",
-            "description": "返回 IMDb 数据集/索引状态，可配合 /imdbupdate 触发更新",
-        }, {
-            "path": "/imdbupdate",
-            "endpoint": self.api_imdbupdate,
-            "methods": ["GET"],
-            "summary": "更新 IMDb 数据集",
-            "description": "后台下载 title.basics 并重建 Adult 索引（约 221MB）",
-        }, {
-            "path": "/imdbcheck",
-            "endpoint": self.api_imdbcheck,
-            "methods": ["GET"],
-            "summary": "IMDb 成人检测",
-            "description": "传入 tconst（tt...），返回是否 Adult",
-        }, {
-            "path": "/retry",
-            "endpoint": self.api_retry,
-            "methods": ["GET"],
-            "summary": "重评/重试一条台账",
-            "description": "传 name 或 hash，删除该条台账状态，下一轮扫描重新判定（用于规则变更后旧拒绝重评）",
-        }, {
-            "path": "/audiocheck",
-            "endpoint": self.api_audiocheck,
-            "methods": ["GET"],
-            "summary": "实际音轨检测",
-            "description": "传入种子内视频相对路径，用 ffprobe 读实际音频流（default 轨优先），TrueHD/DTS 拒绝；detail=1 返回全部流信息",
-        }, {
-            "path": "/subcheck",
-            "endpoint": self.api_subcheck,
-            "methods": ["GET"],
-            "summary": "中字检测",
-            "description": "传入种子内视频相对路径，检测外挂/内嵌中字",
-        }, {
-            "path": "/selftest",
-            "endpoint": self.api_selftest,
-            "methods": ["GET"],
-            "summary": "CD2 连通性自检",
-            "description": "检查 grpcurl/协议/Token 是否可用，返回 CD2 挂载点，不复制任何文件",
-        }]
-
-    def api_imdbstatus(self):
-        st = self._imdb_status()
-        st["enabled"] = bool(getattr(self, "_imdb_enabled", True))
-        return st
-
-    def api_imdbupdate(self, force: int = 1, rebuild: int = 0):
-        if int(rebuild or 0):
-            if not self._imdb_status()["dataset"]:
-                return {"started": False, "error": "数据集不存在，无法只重建索引"}
-            t = threading.Thread(target=lambda: self._imdb_update(force=False), daemon=True)
-            self._imdb_worker = t
-            t.start()
-            return {"started": True, "mode": "rebuild_index_only", "status": self._imdb_status()}
-        started = self._imdb_ensure(force=bool(int(force or 0)), background=True)
-        return {"started": started, "status": self._imdb_status()}
-
-    def api_imdbcheck(self, imdb: str = ""):
-        if not imdb.startswith("tt"):
-            return {"ok": False, "error": "imdb 需为 tt 开头的 tconst"}
-        bad = self._imdb_adult(imdb)
-        return {"imdb": imdb, "index_ready": bad is not None, "adult": bad,
-                "reason": "索引未就绪" if bad is None else ("成人影片（IMDb Adult）" if bad else "非成人")}
-
-    def api_retry(self, name: str = "", hash: str = ""):
-        state = self.get_data("state_v2") or {}
-        target = None
-        if hash and hash in state:
-            target = hash
-        elif name:
-            for h, rec in state.items():
-                if (rec or {}).get("name") == name:
-                    target = h
-                    break
-        if not target:
-            return {"ok": False, "error": "未找到对应台账（name/hash）"}
-        old = state.pop(target)
-        self.save_data("state_v2", state)
-        return {"ok": True, "hash": target, "removed_status": (old or {}).get("status"),
-                "removed_reason": (old or {}).get("reason")}
-
-    def api_audiocheck(self, name: str = "", detail: int = 0, path: str = ""):
-        if path:
-            if ".." in path or not path.startswith("/downloads/"):
-                return {"ok": False, "error": "path 必须是容器内 /downloads/ 下的绝对路径"}
-            target = path
-        elif name and ".." not in name:
-            target = os.path.join(self._save_prefix, name.lstrip("/"))
-        else:
-            return {"ok": False, "error": "需要 name（种子内相对路径）或 path（/downloads/ 绝对路径）"}
-        video = {"name": target, "size": 0}
-        ok, reason = self._audio_check(video)
-        out = {"ok": ok, "reason": reason, "path": target}
-        if int(detail or 0):
-            out["streams"] = self._stream_detail(video)
-        return out
-
-    def api_subcheck(self, name: str = "", detail: int = 0):
-        if not name or ".." in name:
-            return {"ok": False, "error": "name 必须是种子内相对路径"}
-        video = {"name": name, "size": 0}
-        ok, reason = self._has_chs(video, [], None)
-        out = {"ok": ok, "reason": reason, "path": os.path.join(self._save_prefix, name.lstrip("/"))}
-        if int(detail or 0):
-            path = out["path"]
-            rows = []
-            sampled = 0
-            for st in self._sub_streams(path):
-                tags = st.get("tags") or {}
-                disp = st.get("disposition") or {}
-                row = {"index": st.get("index"), "codec": st.get("codec_name"),
-                       "lang": tags.get("language"), "title": tags.get("title"),
-                       "forced": bool(disp.get("forced") or 0),
-                       "default": bool(disp.get("default") or 0)}
-                if st.get("codec_name") in {"subrip", "ass", "ssa", "webvtt", "mov_text", "srt", "text"} and isinstance(st.get("index"), int) and sampled < 3:
-                    sampled += 1
-                    sample = self._sub_text_sample(path, st.get("index"))
-                    row["cjk_chars"] = len(re.findall(r"[\u4e00-\u9fff]", sample or ""))
-                    row["sample"] = (sample or "")[:120].replace("\n", " ")
-                rows.append(row)
-            out["substreams"] = rows
-        return out
-
-    def api_selftest(self):
-        if not self._cd2_token:
-            return {"ok": False, "error": "未配置 CD2 Token"}
-        try:
-            data = self._cd2("GetMountPoints")
-        except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": str(e)[:300]}
-        mounts = data.get("mountPoints") or []
-        return {"ok": True, "mounts": [{"name": m.get("name"), "mountPoint": m.get("mountPoint"),
-                                        "sourceDir": m.get("sourceDir"), "isMounted": m.get("isMounted")}
-                                       for m in mounts]}
-
-    def api_probe(self, name: str = ""):
-        meta = self._parse_release(name)
-        tmdb = self._tmdb_search(meta["cn"] or meta["title"], meta["year"], meta["is_tv"],
-                                extra_variants=meta.get("variants"))
-        out: Dict[str, Any] = {"input": name, "meta": meta,
-                               "tmdb": None if not tmdb else {
-                                   "id": tmdb.get("id"),
-                                   "title": tmdb.get("title") or tmdb.get("name"),
-                                   "date": tmdb.get("release_date") or tmdb.get("first_air_date")}}
-        if tmdb:
-            try:
-                r = requests.get(f"https://api.themoviedb.org/3/movie/{tmdb.get('id')}/external_ids",
-                                 params={"api_key": self._tmdb_key}, timeout=20, proxies=self._proxies())
-                out["imdb_id"] = (r.json() or {}).get("imdb_id") if r.status_code == 200 else None
-            except Exception:
-                out["imdb_id"] = None
-            if out.get("imdb_id"):
-                out["imdb_adult"] = self._imdb_adult(out["imdb_id"])
-            gok, greason, gdetail = self._genre_check(tmdb, meta["is_tv"])
-            out["genre_ok"] = gok
-            out["genre_reason"] = greason
-            out["genres"] = [g.get("name") for g in ((gdetail or {}).get("genres") or []) if isinstance(g, dict)]
-            out["adult"] = bool((gdetail or {}).get("adult"))
-            out["runtime"] = (gdetail or {}).get("runtime")
-        if tmdb:
-            year, folder, fname = self._build_names(meta, tmdb, {"name": name})
-            out["year"], out["folder"], out["target_name"] = year, folder, fname
-        return out
-
-    def get_page(self) -> Optional[List[dict]]:
-        rows = self._status_rows()
-        if rows is None:
-            return [{"component": "VAlert", "props": {"type": "warning", "text": "未找到可用的 qbittorrent 下载器"}}]
-        ui = self.get_data("ui") or {}
-        try:
-            size = int(ui.get("size") or 10)
-        except Exception:
-            size = 10
-        if size not in (10, 20, 50, 100):
-            size = 10
-        rank = {"downloading": 0, "pending": 1, "copying": 2, "review": 3, "planned": 4, "done": 5}
-        ordered = sorted(rows, key=lambda r: (rank.get(r["status"], 9), r["name"]))
-        total = len(ordered)
-        pages = max(1, (total + size - 1) // size)
-        done = sum(1 for r in rows if r["status"] == "done")
-        review = sum(1 for r in rows if r["status"] == "review")
-        other = total - done - review
-        esc = lambda x: (str(x).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "&#x27;").replace('"', "&quot;"))
-        badge = {
-            "done": ("#2e7d32", "rgba(46,125,50,.15)"),
-            "review": ("#c62828", "rgba(198,40,40,.15)"),
-            "downloading": ("#1565c0", "rgba(21,101,192,.15)"),
-            "pending": ("#6a1b9a", "rgba(106,27,154,.15)"),
-            "copying": ("#ef6c00", "rgba(239,108,0,.15)"),
-            "planned": ("#ef6c00", "rgba(239,108,0,.15)"),
-            "error": ("#c62828", "rgba(198,40,40,.15)"),
-        }
-        status_cn = {"done": "已上传", "review": "拒绝/跳过", "downloading": "下载中",
-                     "pending": "待处理", "copying": "复制中", "planned": "演练计划",
-                     "retry": "重试中", "waiting": "等待文件", "error": "出错"}
-        trs = []
-        for idx, r in enumerate(ordered):
-            fg, bg = badge.get(r["status"], ("#555", "rgba(128,128,128,.15)"))
-            hidden = "" if idx < size else "display:none"
-            trs.append(
-                f"<tr class='b2p-row' style='border-bottom:1px solid rgba(128,128,128,.12);{hidden}'>"
-                f"<td style='padding:9px 10px;white-space:nowrap;color:#888'>{esc(r['size'])}</td>"
-                f"<td style='padding:9px 10px;white-space:nowrap;color:#888'>{esc(r['progress'])}</td>"
-                f"<td style='padding:9px 10px;white-space:nowrap'>"
-                f"<span style='display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;color:{fg};background:{bg}'>{esc(status_cn.get(r['status'], r['status']))}</span></td>"
-                f"<td style='padding:9px 10px;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='{esc(r['name'])}'>{esc(r['name'])}</td>"
-                f"<td style='padding:9px 10px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='{esc(r['reason'])}'>{esc(r['reason'])}</td></tr>")
-
-        def nav_js(action):
-            return ("(function(el,a){var w=el.closest('.b2p-wrap');if(!w)return;"
-                    "var rows=w.querySelectorAll('.b2p-row');var size=+w.dataset.size;var page=+w.dataset.page;"
-                    "if(a==='next')page++;else if(a==='prev')page--;else if(a.charAt(0)==='s'){size=+a.slice(1);page=1;}"
-                    "var pages=Math.max(1,Math.ceil(rows.length/size));"
-                    "page=Math.min(Math.max(1,page),pages);w.dataset.page=page;w.dataset.size=size;"
-                    "for(var i=0;i<rows.length;i++){rows[i].style.display=(i>=(page-1)*size&&i<page*size)?'':'none';}"
-                    "var info=w.querySelector('.b2p-info');if(info)info.textContent='第 '+page+'/'+pages+' 页 · 每页 '+size+' 条';"
-                    "})(this,'" + action + "')")
-
-        def btn_html(label, action, extra=""):
-            return (f"<button type='button' onclick=\"{nav_js(action)}\" "
-                    f"style='margin:0 6px 6px 0;padding:4px 12px;border-radius:6px;border:1px solid rgba(128,128,128,.35);"
-                    f"background:rgba(128,128,128,.08);color:inherit;font-size:13px;cursor:pointer;{extra}'>{label}</button>")
-
-        size_btns = "".join(btn_html(f"{sz} 条", f"s{sz}") for sz in (10, 20, 50, 100))
-        html = (
-            "<style>"
-            ".b2p-wrap{padding:2px 2px 8px}"
-            ".b2p-chips{display:flex;gap:8px;flex-wrap:wrap;margin:2px 0 10px}"
-            ".b2p-chip{padding:2px 10px;border-radius:999px;font-size:12px;border:1px solid rgba(128,128,128,.3)}"
-            ".b2p-scroll{max-height:420px;overflow:auto;border:1px solid rgba(128,128,128,.22);border-radius:10px}"
-            ".b2p-tbl{width:100%;border-collapse:separate;border-spacing:0;font-size:13px}"
-            ".b2p-tbl thead th{position:sticky;top:0;background:rgba(128,128,128,.10);backdrop-filter:blur(6px);"
-            "text-align:left;padding:8px 10px;font-weight:600;color:#888;border-bottom:1px solid rgba(128,128,128,.22);z-index:1}"
-            ".b2p-tbl tbody tr:hover{background:rgba(128,128,128,.08)}"
-            "</style>"
-            f"<div class='b2p-wrap' data-page='1' data-size='{size}'>"
-            "<div class='b2p-chips'>"
-            f"<span class='b2p-chip' style='color:#2e7d32'>已上传 {done}</span>"
-            f"<span class='b2p-chip' style='color:#c62828'>拒绝/跳过 {review}</span>"
-            f"<span class='b2p-chip' style='color:#1565c0'>下载中/待处理 {other}</span>"
-            f"<span class='b2p-chip' style='color:#888'>共 {total} 个种子</span>"
-            f"<span class='b2p-chip b2p-info' style='color:#888'>第 1/{pages} 页 · 每页 {size} 条</span>"
-            "</div>"
-            "<div class='b2p-scroll'><table class='b2p-tbl'>"
-            "<thead><tr><th>体积</th><th>进度</th><th>状态</th><th>种子</th><th>原因 / 目标</th></tr></thead>"
-            "<tbody>" + "".join(trs) + "</tbody></table></div>"
-            "<div style='margin-top:10px'>"
-            + btn_html("上一页", "prev") + btn_html("下一页", "next")
-            + "<span style='display:inline-block;margin:0 8px'>每页：</span>" + size_btns
-            + "</div></div>"
-        )
-        return [{"component": "div", "html": html}]
-
-    def _status_rows(self):
-        client = self._qb_client()
-        if not client:
+    @staticmethod
+    def _parse_number(value: Any) -> Optional[Union[int, float]]:
+        """兼容解析历史配置中的整数、浮点数和空值"""
+        if value is None or value == "":
             return None
         try:
-            torrents = client.torrents_info()
-        except Exception:
+            number = float(value)
+        except (TypeError, ValueError):
             return None
-        state = self.get_data("state_v2") or {}
-        rows = []
-        for t in torrents:
-            save_path = getattr(t, "save_path", "") or ""
-            if not save_path.startswith(self._save_prefix):
-                continue
-            h = getattr(t, "hash", "")
-            rec = state.get(h) or {}
-            progress = getattr(t, "progress", 0) or 0
-            if rec.get("status") == "done":
-                status, reason = "done", rec.get("target_name") or "已上传"
-            elif rec.get("status") == "copying":
-                status, reason = "copying", "复制中"
-            elif rec.get("status") == "review":
-                status, reason = "review", rec.get("reason") or "被拒绝"
-            elif rec.get("status") == "planned":
-                status, reason = "planned", rec.get("target_name") or "演练计划"
-            elif rec.get("status") == "retry":
-                status, reason = "retry", rec.get("reason") or "重试中"
-            elif rec.get("status") == "waiting":
-                status, reason = "waiting", rec.get("reason") or "等待文件就绪"
-            elif rec.get("status") == "error":
-                status, reason = "error", rec.get("reason") or rec.get("error") or "出错"
-            else:
-                status = "downloading" if progress < 0.999 else "pending"
-                reason = f"下载中 {progress*100:.1f}%" if progress < 0.999 else "等待下一轮扫描"
-            rows.append({
-                "status_cn": {"done": "已上传", "review": "拒绝/跳过", "downloading": "下载中",
-                              "pending": "待处理", "copying": "复制中", "planned": "演练计划",
-                              "retry": "重试中", "waiting": "等待文件", "error": "出错"}.get(status, status),
-                "name": getattr(t, "name", ""),
-                "size": f"{(getattr(t,'size',0) or 0)/2**30:.2f}GB",
-                "progress": f"{progress*100:.1f}%",
-                "status": status,
-                "reason": reason,
-            })
-        rows.sort(key=lambda r: r["name"])
-        return rows
+        return int(number) if number.is_integer() else number
 
-    def api_ui(self, page: int = 1, size: int = 10):
-        try:
-            size = int(size)
-        except Exception:
-            size = 10
-        if size not in (10, 20, 50, 100):
-            size = 10
-        try:
-            page = max(1, int(page))
-        except Exception:
-            page = 1
-        self.save_data("ui", {"page": page, "size": size})
-        return {"ok": True, "page": page, "size": size}
-
-    def api_status(self):
-        rows = self._status_rows()
-        return {"ok": rows is not None, "rows": rows or []}
-
-    def stop_service(self) -> None:
-        pass
-
-    def get_service(self) -> List[Dict[str, Any]]:
-        return [{
-            "id": "Brush2Pan",
-            "name": "刷流直传 115",
-            "trigger": "interval",
-            "func": self.scan,
-            "kwargs": {"seconds": 60},
-        }]
-
-    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
-        return [
-            {
-                "component": "VForm",
-                "content": [
-                    {"component": "VRow", "content": [
-                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
-                            {"component": "VSwitch", "props": {"model": "enabled", "label": "启用插件"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
-                            {"component": "VSwitch", "props": {
-                                "model": "dry_run", "label": "演练模式（只判定不复制）",
-                                "hint": "首次启用建议开启，只写日志/台账，不调用 CD2 CopyFile。",
-                                "persistent-hint": True}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
-                            {"component": "VSwitch", "props": {
-                                "model": "imdb_adult_check", "label": "IMDb 成人过滤",
-                                "hint": "用 IMDb 数据集 Adult 类型/成人标记判断色情片，首次启用需下载约 221MB 数据集。",
-                                "persistent-hint": True}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
-                            {"component": "VSwitch", "props": {
-                                "model": "require_chs", "label": "必须含中字",
-                                "hint": "检查外挂字幕文件 / 内嵌字幕流 / 文件名标注；未发现中字则拒绝。",
-                                "persistent-hint": True}}]},
-                    ]},
-                    {"component": "VRow", "content": [
-                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
-                            {"component": "VTextField", "props": {
-                                "model": "cd2_grpc", "label": "CD2 gRPC 地址",
-                                "placeholder": "cd2:19798"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
-                            {"component": "VTextField", "props": {
-                                "model": "cd2_token", "label": "CD2 API Token",
-                                "type": "password", "hint": "CD2 设置 → API 令牌，需读写/本地列目录权限",
-                                "persistent-hint": True}}]},
-                    ]},
-                    {"component": "VRow", "content": [
-                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
-                            {"component": "VTextField", "props": {
-                                "model": "src_prefix", "label": "本地源路径（CD2 视角）",
-                                "placeholder": "/Unraid/Media/刷流"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
-                            {"component": "VTextField", "props": {
-                                "model": "dest_root", "label": "115 目标目录",
-                                "placeholder": "/115/媒体/影片"}}]},
-                    ]},
-                    {"component": "VRow", "content": [
-                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
-                            {"component": "VTextField", "props": {
-                                "model": "save_path", "label": "QB 保存路径过滤",
-                                "placeholder": "/downloads/刷流"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
-                            {"component": "VTextField", "props": {
-                                "model": "min_size_mb", "label": "最小体积（MB）",
-                                "type": "number", "placeholder": "300"}}]},
-                    ]},
-                    {"component": "VRow", "content": [
-                        {"component": "VCol", "props": {"cols": 12}, "content": [
-                            {"component": "VTextField", "props": {
-                                "model": "tmdb_key", "label": "TMDB API Key（留空用 MP 内置）",
-                                "type": "password"}}]},
-                    ]},
-                ],
-            }
-        ], {
-            "enabled": False,
-            "dry_run": True,
-            "require_chs": True,
-            "cd2_grpc": "",
-            "cd2_token": "",
-            "src_prefix": "/Unraid/Media/刷流",
-            "dest_root": "/115/媒体/影片",
-            "save_path": "/downloads/刷流",
-            "min_size_mb": 300,
-            "imdb_adult_check": True,
-            "tmdb_key": "",
-        }
-
-    # ---------------- 工具 ----------------
-    def _data_dir(self) -> Path:
-        p = self.get_data_path()
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-
-    def _proxies(self) -> Optional[dict]:
-        proxy = getattr(settings, "PROXY", None)
-        if not proxy:
-            return None
-        if isinstance(proxy, dict):
-            return proxy
-        return {"http": str(proxy), "https": str(proxy)}
-
-    def _ensure_grpcurl(self) -> Optional[str]:
-        data = self._data_dir()
-        bin_path = data / "grpcurl"
-        if bin_path.exists() and os.access(bin_path, os.X_OK):
-            return str(bin_path)
-        proxy = getattr(settings, "GITHUB_PROXY", "") or ""
-        urls = [url for url in (GRPCURL_URL, proxy.rstrip("/") + "/" + GRPCURL_URL) if url]
-        for url in urls:
-            try:
-                logger.info(f"刷流直传：下载 grpcurl ← {url}")
-                resp = requests.get(url, timeout=120, proxies=self._proxies())
-                resp.raise_for_status()
-                tar_path = data / "grpcurl.tar.gz"
-                tar_path.write_bytes(resp.content)
-                with tarfile.open(tar_path) as tf:
-                    member = next(m for m in tf.getmembers() if m.name.endswith("/grpcurl") or m.name == "grpcurl")
-                    member.name = "grpcurl"
-                    tf.extract(member, path=data)
-                tar_path.unlink(missing_ok=True)
-                os.chmod(bin_path, 0o755)
-                return str(bin_path)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"刷流直传：grpcurl 下载失败 {url}: {e}")
-        return None
-
-    def _cd2(self, method: str, payload: Optional[dict] = None, timeout: int = 60) -> dict:
-        exe = self._ensure_grpcurl()
-        if not exe:
-            raise RuntimeError("grpcurl 不可用")
-        proto = Path(__file__).parent / "clouddrive.proto"
-        cmd = [exe, "-plaintext", "-import-path", str(proto.parent), "-proto", str(proto),
-               "-H", f"authorization: Bearer {self._cd2_token}",
-               "-max-time", str(int(timeout))]
-        if payload is not None:
-            cmd += ["-d", json.dumps(payload, ensure_ascii=False)]
-        cmd += [self._cd2_grpc, f"clouddrive.CloudDriveFileSrv/{method}"]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 15)
-        out = (r.stdout or "").strip()
-        if r.returncode != 0:
-            raise RuntimeError((r.stderr or out)[:300])
-        if out.startswith("ERROR"):
-            raise RuntimeError(out[:300])
-        return json.loads(out) if out else {}
-
-    def _cd2_checked(self, method: str, payload: Optional[dict] = None, timeout: int = 60) -> dict:
-        """调用 CD2 写操作并校验 FileOperationResult.success；失败抛异常（调用方按临时错误重试）。"""
-        data = self._cd2(method, payload, timeout=timeout)
-        if isinstance(data, dict):
-            if "success" in data and data.get("success") is False:
-                raise RuntimeError(f"{method} 失败: {data.get('errorMessage') or data}")
-            if method == "CreateFolder" and not data.get("folderCreated"):
-                raise RuntimeError("CreateFolder 未返回 folderCreated")
+    def to_dict(self) -> Dict[str, Any]:
+        """返回可持久化和供前端编辑的任务配置"""
+        data = {"id": self.id, "name": self.name}
+        data.update({field: getattr(self, field) for field in TASK_CONFIG_FIELDS})
         return data
 
-    def _cd2_find(self, parent: str, path: str) -> Optional[dict]:
-        """查文件；NotFound 返回 None，其它错误（token/网络/协议）抛异常，调用方必须 fail-closed。"""
-        try:
-            return self._cd2("FindFileByPath", {"parentPath": parent, "path": path})
-        except RuntimeError as e:
-            if "NotFound" in str(e) or "not found" in str(e).lower():
-                return None
-            raise
+
+class Brush2Pan(_PluginBase):
+    """
+    多站点独立任务刷流插件
+    """
+
+    plugin_name = "刷流直传 115"
+    plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
+    plugin_icon = "brush2pan.png"
+    plugin_version = "0.5.0"
+    plugin_author = "lutian98"
+    author_url = "https://github.com/lutian98/MoviePilot-Plugins"
+    plugin_config_prefix = "brush2pan_"
+    plugin_order = 90
+    auth_level = 2
+
+    DATA_SCHEMA_VERSION = 3
+    MAX_RUN_HISTORY = 50
+    GLOBAL_BRUSH_TAG = "刷流"
+    TASK_DATA_NAMES = (
+        "torrents",
+        "archived",
+        "unmanaged",
+        "statistic",
+        "runs",
+        "download_failures",
+    )
+
+    def init_plugin(self, config: dict = None) -> None:
+        """初始化全局开关、任务配置、运行锁和历史数据迁移"""
+        raw_config = config or {}
+        data_upload = self.get_data("upload_cfg") or {}
+        data_prefilter = self.get_data("prefilter_cfg") or {}
+        data_random = self.get_data("random_cfg") or {}
+        self._upload_cfg = raw_config.get("upload") if isinstance(raw_config.get("upload"), dict) and raw_config.get("upload") else (data_upload if isinstance(data_upload, dict) else {})
+        self._prefilter_cfg = raw_config.get("prefilter") if isinstance(raw_config.get("prefilter"), dict) else (data_prefilter if isinstance(data_prefilter, dict) else {"enabled": False})
+        self._random_cfg = raw_config.get("random_fallback") if isinstance(raw_config.get("random_fallback"), dict) else (data_random if isinstance(data_random, dict) else {"enabled": False, "per_round": 1, "reserve_percent": 60})
+        if self._upload_cfg:
+            self.save_data("upload_cfg", self._upload_cfg)
+        self.save_data("prefilter_cfg", self._prefilter_cfg)
+        self.save_data("random_cfg", self._random_cfg)
+        self._task_context = threading.local()
+        self._task_locks: Dict[str, threading.Lock] = {}
+        self._brush_lock = threading.Lock()
+        self._global_delete_lock = threading.Lock()
+        self._runtime_lock = threading.Lock()
+        self._runtime: Dict[str, dict] = {}
+        self._subscribe_infos: Dict[str, List[str]] = {}
+        self._enabled = bool(raw_config.get("enabled", False))
+        self._show_sidebar_nav = bool(raw_config.get("show_sidebar_nav", True))
+
+        legacy_config = not isinstance(raw_config.get("tasks"), list) and bool(raw_config.get("brushsites"))
+        for field in GLOBAL_LIMIT_FIELDS:
+            value = raw_config.get(field)
+            if value is None and legacy_config:
+                value = raw_config.get(field.removeprefix("global_"))
+            parsed_value = BrushTaskConfig._parse_number(value)
+            setattr(self, f"_{field}", parsed_value if parsed_value and parsed_value > 0 else None)
+        global_proxy_delete = raw_config.get(
+            "global_proxy_delete",
+            raw_config.get("proxy_delete", False) if legacy_config else False,
+        )
+        legacy_delete_range = raw_config.get("delete_size_range") if legacy_config else None
+        self._global_proxy_delete, self._global_delete_size_range = self._validate_global_dynamic_delete_config(
+            global_proxy_delete,
+            raw_config.get("global_delete_size_range", legacy_delete_range),
+        )
+
+        task_rows = raw_config.get("tasks") if isinstance(raw_config.get("tasks"), list) else None
+        migrated = task_rows is None and bool(raw_config.get("brushsites"))
+        if migrated:
+            task_rows = self._migrate_legacy_config(raw_config)
+        task_rows = task_rows or []
+
+        self._task_configs: Dict[str, BrushTaskConfig] = {}
+        for row in task_rows:
+            if not isinstance(row, dict):
+                continue
+            task = BrushTaskConfig(row)
+            if not self._validate_task_reference(task, notify=False):
+                task.enabled = False
+            self._task_configs[task.id] = task
+            self._task_locks[task.id] = threading.Lock()
+            self._runtime[task.id] = {"state": "idle", "operation": None, "last_error": None}
+
+        normalized = self._current_config()
+        if migrated or raw_config != normalized:
+            self.update_config(normalized)
+        self._migrate_legacy_data()
+        self._migrate_torrent_identity_data()
+        self._upload_engine = UploadEngine(self, self._upload_cfg)
+        if not self._prefilter_cfg.get("enabled", False):
+            logger.info("刷流直传：预筛已关闭，所有候选按原规则下载")
+
+        # V5 为任务增加了唯一标签；启动时回收升级前已经失去任务配置的孤立标签。
+        if self._enabled:
+            try:
+                ThreadHelper().submit(self._cleanup_unused_task_tags)
+            except Exception as err:
+                logger.warning(f"提交刷流标签清理任务失败：{str(err)}")
+
+        if migrated and raw_config.get("onlyonce") and self._enabled:
+            for task in self._task_configs.values():
+                if task.enabled:
+                    ThreadHelper().submit(self.brush, task.id)
+                    ThreadHelper().submit(self.check, task.id)
+
+    def get_state(self) -> bool:
+        """返回插件全局启用状态"""
+        return bool(getattr(self, "_enabled", False))
 
     @staticmethod
-    def _size_of(found: dict) -> int:
-        try:
-            return int((found or {}).get("size") or 0)
-        except Exception:
-            return 0
-
-    # ---------------- 识别 / 判定 ----------------
-    @staticmethod
-    def _parse_release(filename: str) -> dict:
-        stem = os.path.splitext(os.path.basename(filename))[0]
-        cn = None
-        m = re.match(r"^\[([^\]]+)\]", stem)
-        body = stem
-        if m:
-            cn = m.group(1).strip()
-            body = stem[m.end():]
-        toks = _tokens(body)
-        res = None
-        for t in toks:
-            lt = t.lower()
-            if lt in RES_TOKENS:
-                res = "2160p" if lt == "4k" else lt
-                break
-        years = [int(t) for t in toks if re.fullmatch(r"(?:19|20)\d{2}", t)]
-        year = years[-1] if years else None
-        cut_idx = len(toks)
-        for i, t in enumerate(toks):
-            if _is_marker_token(t) or EP_TOKEN_RE.match(t):
-                cut_idx = i
-                break
-        title_toks = toks[:cut_idx]
-        # 去掉发布属性词与与发布年相同的年份 token（年份出现在中间也能剔除，如 The Shining 1980 USA CC）
-        title_toks = [t for t in title_toks
-                      if t.lower() not in STRIP_TITLE_TOKENS
-                      and not (re.fullmatch(r"(?:19|20)\d{2}", t) and int(t) == (year if year is not None else -1))]
-        if not title_toks:
-            title_toks = [t for t in toks if not _is_marker_token(t) and not EP_TOKEN_RE.match(t)]
-        title = " ".join(title_toks).strip(" -_")
-        if not title:
-            title = body.strip()
-        tv = any(EP_TOKEN_RE.match(t) for t in toks) or bool(re.search(r"(?i)S\d{2,3}(E\d{1,3})?", body))
-        # 额外搜索候选：保留标点（+ / : 等）的原始标题，避免 "3.0+1.0" 被拆成 "3 0 1 0"
-        variants = [title]
-        if cn:
-            variants.append(cn)
-        # 保留版本号里的点（3.0+1.0），其余点/下划线转空格
-        raw = re.sub(r"[._]+", " ", re.sub(r"(?<!\d)\.|\.(?!\d)", " ", body).replace("_", " "))
-        raw = re.sub(r"\s+", " ", raw).strip(" -_")
-        m = re.search(r"(?i)\b(?:2160p|1080p|4k|bluray|blu-ray|web-?dl|webrip|hdrip|hdtv|remux|dvdrip|bdrip)\b", raw)
-        if m:
-            raw = raw[:m.start()].strip(" -_")
-        if year:
-            raw = re.sub(rf"(?<!\d){year}(?!\d)", " ", raw)
-        raw = re.sub(r"(?i)\b(?:rerip|repack|proper|limited|internal|readnfo|diy)\b", " ", raw)
-        raw = re.sub(r"\b(?:TWN|HKG|USA|GER|FRA|JPN|KOR|ITA|ESP|CAN|AUS|UK)\b", " ", raw)
-        raw = re.sub(r"\s+", " ", raw).strip(" -_")
-        if raw:
-            variants.append(raw)
-        no_movie = re.sub(r"(?i)\bthe\s+movie\b", " ", raw or title)
-        no_movie = re.sub(r"\s+", " ", no_movie).strip(" -_")
-        if no_movie:
-            variants.append(no_movie)
-        seen = set()
-        variants = [x for x in variants if x and not (x in seen or seen.add(x))]
-        return {"title": cn or title, "year": year, "resolution": res, "is_tv": tv, "cn": cn,
-                "variants": variants}
+    def get_command() -> List[Dict[str, Any]]:
+        """当前插件不注册远程命令"""
+        return []
 
     @staticmethod
-    def _title_variants(title: str) -> List[str]:
-        """中英混排标题拆出中文/英文候选，提升 TMDB 命中率。"""
-        out = [title]
-        cjk = "".join(ch for ch in title if "\u4e00" <= ch <= "\u9fff")
-        if cjk and cjk != title:
-            out.append(cjk)
-        non_cjk = re.sub(r"[\u4e00-\u9fff]+", " ", title)
-        non_cjk = re.sub(r"\s+", " ", non_cjk).strip(" -_")
-        if non_cjk and non_cjk != title:
-            out.append(non_cjk)
-        return [x for x in out if x]
+    def get_render_mode() -> Tuple[str, str]:
+        """声明使用 Vue 联邦组件渲染插件界面"""
+        return "vue", "dist/assets"
 
-    def _tmdb_search(self, title: str, year: Optional[int], is_tv: bool,
-                     extra_variants: Optional[List[str]] = None) -> Optional[dict]:
-        if not self._tmdb_key:
-            logger.warning("刷流直传：没有 TMDB key")
-            return None
-        key = (title, year, bool(is_tv))
-        cache = getattr(self, "_tmdb_cache", None)
-        if cache is None:
-            cache = self._tmdb_cache = {}
-        if key in cache:
-            return cache[key]
-        candidates: List[str] = []
-        # 先试主标题（中文名优先，避免英文副标题先命中同名不同片），再试原始标题变体
-        for v in self._title_variants(title) + [title] + list(extra_variants or []):
-            if v and v not in candidates:
-                candidates.append(v)
-        # 去掉尾部多余 token（地区/版本/组名），提升裸标题命中率
-        for v in list(candidates):
-            toks = v.split()
-            for cut in (1, 2):
-                if len(toks) - cut >= 2:
-                    cand = " ".join(toks[:-cut])
-                    if cand not in candidates:
-                        candidates.append(cand)
-        for variant in candidates:
-            result = self._tmdb_search_one(variant, year, is_tv)
-            if result:
-                cache[key] = result
-                return result
-        return None
+    def get_sidebar_nav(self) -> List[Dict[str, Any]]:
+        """向主界面整理分组注册刷流任务入口"""
+        if not self.get_state() or not getattr(self, "_show_sidebar_nav", True):
+            return []
+        return [
+            {
+                "nav_key": "main",
+                "title": "站点刷流",
+                "icon": "mdi-sync",
+                "section": "organize",
+                "permission": "manage",
+                "order": 45,
+            },
+            {
+                "nav_key": "ledger",
+                "title": "直传台账",
+                "icon": "mdi-clipboard-text-clock-outline",
+                "section": "organize",
+                "permission": "manage",
+                "order": 46,
+            },
+        ]
 
-    def _tmdb_detail(self, tmdb_id, is_tv: bool = False) -> Optional[dict]:
-        if not self._tmdb_key or not tmdb_id:
+    def get_api(self) -> List[Dict[str, Any]]:
+        """注册 Vue 工作台使用的刷流任务 API"""
+        return [
+            {
+                "path": "/status",
+                "endpoint": self.get_status,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "获取刷流任务总览",
+            },
+            {
+                "path": "/settings",
+                "endpoint": self.update_settings,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "更新刷流插件设置",
+            },
+            {
+                "path": "/tasks",
+                "endpoint": self.create_task,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "创建刷流任务",
+            },
+            {
+                "path": "/tasks/{task_id}",
+                "endpoint": self.get_task_detail,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "获取刷流任务详情",
+            },
+            {
+                "path": "/tasks/{task_id}",
+                "endpoint": self.update_task,
+                "methods": ["PUT"],
+                "auth": "bear",
+                "summary": "更新刷流任务",
+            },
+            {
+                "path": "/tasks/{task_id}",
+                "endpoint": self.delete_task,
+                "methods": ["DELETE"],
+                "auth": "bear",
+                "summary": "删除刷流任务",
+            },
+            {
+                "path": "/tasks/{task_id}/state",
+                "endpoint": self.update_task_state,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "启用或暂停刷流任务",
+            },
+            {
+                "path": "/tasks/{task_id}/run",
+                "endpoint": self.run_task,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "立即执行刷流刷新",
+            },
+            {
+                "path": "/tasks/{task_id}/check",
+                "endpoint": self.check_task,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "立即检查刷流种子",
+            },
+            {
+                "path": "/tasks/{task_id}/clear",
+                "endpoint": self.clear_task_data,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "清除单个刷流任务数据",
+            },
+            {
+                "path": "/upload/settings",
+                "endpoint": self.get_upload_settings,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "获取直传设置",
+            },
+            {
+                "path": "/upload/settings",
+                "endpoint": self.update_upload_settings,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "更新直传/预筛/随机兜底设置",
+            },
+            {
+                "path": "/upload/status",
+                "endpoint": self.get_upload_status,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "直传上传状态",
+            },
+            {
+                "path": "/upload/selftest",
+                "endpoint": self.get_upload_selftest,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "CD2 连通性自检",
+            },
+            {
+                "path": "/upload/records",
+                "endpoint": self.get_upload_records,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "直传上传台账",
+            },
+            {
+                "path": "/upload/ledger",
+                "endpoint": self.get_upload_ledger,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "直传台账（筛选/分页/汇总）",
+            },
+            {
+                "path": "/migration/export",
+                "endpoint": self.export_migration,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "导出插件配置/任务/台账供 ID 迁移",
+            },
+            {
+                "path": "/migration/import",
+                "endpoint": self.import_migration,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "从迁移文件导入配置/任务/台账",
+            },
+            {
+                "path": "/upload/retry",
+                "endpoint": self.retry_upload_record,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "重试单条直传台账",
+            },
+        ]
+
+    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
+        """Vue 配置组件只需要接收当前配置模型"""
+        return [], self._current_config()
+
+    def get_page(self) -> List[dict]:
+        """Vue 详情组件自行通过插件 API 获取页面数据"""
+        return []
+
+    def get_dashboard(self, key: str, **kwargs) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], None]]:
+        """保留原有仪表板入口并改由 Vue 组件渲染"""
+        if not self.get_state():
             return None
-        path = ("tv/" if is_tv else "movie/") + str(tmdb_id)
+        return (
+            {"cols": 12, "sm": 6, "md": 6},
+            {
+                "title": "站点刷流",
+                "subtitle": "多任务运行概览",
+                "refresh": 30,
+                "border": True,
+            },
+            None,
+        )
+
+    def get_service(self) -> List[Dict[str, Any]]:
+        """为每个启用任务注册独立的刷流刷新和状态检查服务"""
+        if not self.get_state():
+            return []
+        services: List[Dict[str, Any]] = []
+        for task in self._task_configs.values():
+            if not task.enabled:
+                continue
+            if task.cron:
+                try:
+                    brush_trigger: Union[str, CronTrigger] = CronTrigger.from_crontab(task.cron)
+                    brush_kwargs: Dict[str, Any] = {}
+                except ValueError as err:
+                    logger.error(f"刷流任务 [{task.name}] CRON 表达式无效：{str(err)}")
+                    brush_trigger = "interval"
+                    brush_kwargs = {"minutes": task.brush_interval}
+            else:
+                brush_trigger = "interval"
+                brush_kwargs = {"minutes": task.brush_interval}
+            services.append(
+                {
+                    "id": f"Task_{task.id}_Brush",
+                    "name": f"刷流刷新 - {task.name}",
+                    "trigger": brush_trigger,
+                    "func": self.brush,
+                    "kwargs": brush_kwargs,
+                    "func_kwargs": {"task_id": task.id},
+                }
+            )
+            services.append(
+                {
+                    "id": f"Task_{task.id}_Check",
+                    "name": f"刷流检查 - {task.name}",
+                    "trigger": "interval",
+                    "func": self.check,
+                    "kwargs": {"minutes": task.check_interval},
+                    "func_kwargs": {"task_id": task.id},
+                }
+            )
+            promotion_expiry = self._next_promotion_expiry(task)
+            if promotion_expiry:
+                services.append(
+                    {
+                        "id": f"Task_{task.id}_PromotionExpiry",
+                        "name": f"促销到期检查 - {task.name}",
+                        "trigger": "date",
+                        "func": self._check_promotion_expiry,
+                        "kwargs": {"run_date": promotion_expiry},
+                        "func_kwargs": {"task_id": task.id},
+                    }
+                )
+        upload_engine = getattr(self, "_upload_engine", None)
+        if upload_engine and upload_engine.get_state():
+            services.append({
+                "id": "Brush2PanUpload",
+                "name": "直传 115 上传",
+                "trigger": "interval",
+                "func": upload_engine.scan,
+                "kwargs": {"seconds": 60},
+            })
+        return services
+
+    def stop_service(self) -> None:
+        """插件不再维护私有调度器，公共服务由宿主统一停止"""
+        with getattr(self, "_runtime_lock", threading.Lock()):
+            for runtime in getattr(self, "_runtime", {}).values():
+                runtime.update({"state": "idle", "operation": None})
+
+    @property
+    def service_info(self) -> Optional[ServiceInfo]:
+        """获取当前任务绑定的下载器服务"""
+        task = self._get_task_config()
+        if not task or not task.downloader:
+            return None
+        service = DownloaderHelper().get_service(name=task.downloader)
+        if not service:
+            self._log_and_notify_error(f"刷流任务 [{task.name}] 获取下载器实例失败，请检查配置")
+            return None
+        if service.instance.is_inactive():
+            self._log_and_notify_error(f"刷流任务 [{task.name}] 下载器未连接")
+            return None
+        return service
+
+    @property
+    def downloader(self) -> Optional[Union[Qbittorrent, Transmission]]:
+        """返回当前任务绑定的下载器实例"""
+        service = self.service_info
+        return service.instance if service else None
+
+    def get_status(self) -> schemas.Response:
+        """返回全局设置、任务摘要和前端可选项"""
+        return schemas.Response(success=True, data=self._build_status_data())
+
+    def update_settings(self, payload: Brush2PanSettingsPayload) -> schemas.Response:
+        """更新插件全局开关并刷新宿主任务调度"""
+        global_dynamic_delete_was_enabled = self._global_dynamic_delete_enabled()
+        self._enabled = payload.enabled
+        self._show_sidebar_nav = payload.show_sidebar_nav
+        for field in GLOBAL_LIMIT_FIELDS:
+            setattr(self, f"_{field}", getattr(payload, field))
+        for field in GLOBAL_DYNAMIC_DELETE_FIELDS:
+            setattr(self, f"_{field}", getattr(payload, field))
+        if global_dynamic_delete_was_enabled and not self._global_dynamic_delete_enabled():
+            for task in self._task_configs.values():
+                if task.proxy_delete and not task.delete_size_range:
+                    task.proxy_delete = False
+        self._save_config()
+        self._refresh_scheduler()
+        return schemas.Response(success=True, data=self._build_status_data())
+
+    def get_upload_settings(self) -> schemas.Response:
+        """返回直传、预筛、随机兜底配置（不含已保存的 token 明文，仅返回是否已设置）。"""
+        cfg = dict(getattr(self, "_upload_cfg", {}) or {})
+        if cfg.get("cd2_token"):
+            cfg["cd2_token"] = "***"
+        return schemas.Response(success=True, data={
+            "upload": cfg,
+            "prefilter": getattr(self, "_prefilter_cfg", {}) or {},
+            "random_fallback": getattr(self, "_random_cfg", {}) or {},
+        })
+
+    def update_upload_settings(self, payload: dict = Body(...)) -> schemas.Response:
+        """更新直传/预筛/随机兜底配置并立即重建上传引擎。"""
+        if isinstance(payload.get("upload"), dict):
+            self._upload_cfg.update(payload.get("upload") or {})
+        else:
+            allowed = {
+                "enabled", "dry_run", "cd2_grpc", "cd2_token", "dest_root", "src_prefix",
+                "save_path", "min_size_mb", "min_runtime_min", "tmdb_key", "require_chs", "accept_hardcoded_subs", "imdb_adult_check", "since",
+            }
+            self._upload_cfg.update({k: v for k, v in payload.items() if k in allowed})
+        if isinstance(payload.get("prefilter"), dict):
+            self._prefilter_cfg.update(payload.get("prefilter") or {})
+        if isinstance(payload.get("random_fallback"), dict):
+            self._random_cfg.update(payload.get("random_fallback") or {})
+            # 固定槽位参数已废弃，统一改用 reserve_percent。
+            self._random_cfg.pop("reserve_slots", None)
+        self.save_data("upload_cfg", self._upload_cfg)
+        self.save_data("prefilter_cfg", self._prefilter_cfg)
+        self.save_data("random_cfg", self._random_cfg)
+        self._upload_engine = UploadEngine(self, self._upload_cfg)
+        self._save_config()
+        self._refresh_scheduler()
+        return schemas.Response(success=True, data={
+            "upload": {k: ("***" if k == "cd2_token" and v else v) for k, v in self._upload_cfg.items()},
+            "prefilter": self._prefilter_cfg,
+            "random_fallback": self._random_cfg,
+        })
+
+    def retry_upload_record(self, payload: dict = Body(...)) -> schemas.Response:
+        """删除指定 hash 的直传台账，让下一轮扫描按规则重新判定。"""
+        engine = getattr(self, "_upload_engine", None)
+        if not engine:
+            return schemas.Response(success=False, message="上传引擎未初始化")
+        target = str(payload.get("hash") or "")
+        state = engine.get_data("state_v2") or {}
+        if not target or target not in state:
+            return schemas.Response(success=False, message="台账中不存在该 hash")
+        old = state.pop(target)
+        engine.save_data("state_v2", state)
+        return schemas.Response(success=True, data={"removed": old})
+
+    def get_upload_ledger(
+        self,
+        status: str = Query("", description="done/copying/review/retry/planned"),
+        site: str = Query("", description="站点名"),
+        resolution: str = Query("", description="720p/1080p/2160p"),
+        keyword: str = Query("", description="片名/种子/原因关键字"),
+        page: int = Query(1, ge=1),
+        page_size: int = Query(50, ge=1, le=200),
+    ) -> schemas.Response:
+        """独立直传台账：服务端筛选、分页、状态汇总和筛选项。"""
+        engine = getattr(self, "_upload_engine", None)
+        if not engine:
+            return schemas.Response(success=False, message="上传引擎未初始化")
+        state = engine.get_data("state_v2") or {}
+        rows = []
+        for h, rec in state.items():
+            if not isinstance(rec, dict):
+                continue
+            meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+            row = {
+                "hash": h,
+                "name": rec.get("name") or "",
+                "title": rec.get("title") or meta.get("title") or meta.get("cn") or "",
+                "status": rec.get("status") or "",
+                "reason": rec.get("reason") or "",
+                "site": rec.get("site") or "",
+                "resolution": rec.get("resolution") or meta.get("resolution") or "",
+                "size": int(rec.get("size") or 0),
+                "tmdb": rec.get("tmdb"),
+                "year": rec.get("year"),
+                "target_name": rec.get("target_name") or "",
+                "dst_dir": rec.get("dst_dir") or "",
+                "attempts": rec.get("attempts") or 0,
+                "created_at": rec.get("created_at") or rec.get("ts"),
+                "uploaded_at": rec.get("uploaded_at") or rec.get("finished"),
+                "audio": rec.get("audio") or "",
+            }
+            rows.append(row)
+        rows.sort(key=lambda item: item.get("created_at") or 0, reverse=True)
+        # 汇总在筛选之前算，保证顶部数字始终是全量口径。
+        today_start = None
         try:
-            r = requests.get("https://api.themoviedb.org/3/" + path,
-                             params={"api_key": self._tmdb_key, "language": "zh-CN"},
-                             timeout=20, proxies=self._proxies())
-            if r.status_code != 200:
-                return None
-            return r.json()
-        except Exception:
-            return None
-
-    # ---------- IMDb 成人（色情）过滤 ----------
-    def _imdb_dir(self):
-        return self.get_data_path() / "imdb"
-
-    def _imdb_status(self) -> dict:
-        d = self._imdb_dir()
-        meta = {}
-        try:
-            meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            from datetime import datetime
+            today_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         except Exception:
             pass
-        ds = d / "title.basics.tsv.gz"
-        worker = getattr(self, "_imdb_worker", None)
-        return {"dir": str(d), "dataset": ds.exists(),
-                "dataset_mb": round(ds.stat().st_size / 1024 / 1024, 1) if ds.exists() else 0,
-                "index": (d / "adult.tsv").exists(), "updated": meta.get("updated"),
-                "count": meta.get("count"), "titles": meta.get("titles"),
-                "updating": bool(worker and worker.is_alive())}
 
-    def _imdb_ensure(self, force: bool = False, background: bool = True) -> bool:
-        st = self._imdb_status()
-        age = time.time() - float(st["updated"]) if st.get("updated") else 1e12
-        need = force or (not st["index"]) or age > IMDB_MAX_AGE_DAYS * 86400
-        if not need or st["updating"]:
-            return False
-        if background:
-            def job():
+        def _is_counted(item, name):
+            st = item.get("status")
+            if name == "copying":
+                return st in ("copying", "planned", "uploading")
+            if name == "review":
+                return st == "review"
+            return st == name
+
+        counts = {
+            "all": len(rows),
+            "done": sum(1 for item in rows if _is_counted(item, "done")),
+            "copying": sum(1 for item in rows if _is_counted(item, "copying")),
+            "review": sum(1 for item in rows if _is_counted(item, "review")),
+            "retry": sum(1 for item in rows if _is_counted(item, "retry")),
+            "today": sum(1 for item in rows if today_start and float(item.get("created_at") or 0) >= today_start),
+        }
+        options = {
+            "sites": sorted({item["site"] for item in rows if item.get("site")}),
+            "resolutions": sorted({item["resolution"] for item in rows if item.get("resolution")}, reverse=True),
+        }
+        filtered = rows
+        if status:
+            filtered = [item for item in filtered if _is_counted(item, status)]
+        if site:
+            filtered = [item for item in filtered if item.get("site") == site]
+        if resolution:
+            filtered = [item for item in filtered if item.get("resolution") == resolution]
+        if keyword:
+            kw = keyword.strip().lower()
+            filtered = [
+                item for item in filtered
+                if kw in f"{item.get('name','')} {item.get('title','')} {item.get('reason','')}".lower()
+            ]
+        total = len(filtered)
+        start = (page - 1) * page_size
+        items = filtered[start:start + page_size]
+        return schemas.Response(success=True, data={
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "counts": counts,
+            "options": options,
+        })
+
+    def export_migration(self) -> schemas.Response:
+        """导出当前插件全部配置与持久化数据到容器 /tmp，供改名迁移导入。"""
+        import os
+        payload = {"config": self._current_config(), "data": {}}
+        for task_id in list(getattr(self, "_task_configs", {}).keys()):
+            for name in self.TASK_DATA_NAMES:
                 try:
-                    self._imdb_update(force=force)
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(f"刷流直传：IMDb 数据集更新失败 {e}")
-            t = threading.Thread(target=job, daemon=True)
-            self._imdb_worker = t
-            t.start()
-            logger.info("刷流直传：IMDb 数据集更新已在后台启动")
-            return True
-        self._imdb_update()
+                    value = self._get_task_data(task_id, name)
+                except Exception:
+                    value = None
+                if value not in (None, {}, []):
+                    payload["data"][f"task.{task_id}.{name}"] = value
+        for key in ("upload_cfg", "prefilter_cfg", "random_cfg", "upload_state_v2",
+                    "upload_policy_ver", "task_data_schema_version",
+                    "statistic", "torrents", "archived", "unmanaged"):
+            try:
+                value = self.get_data(key)
+            except Exception:
+                value = None
+            if value is not None:
+                payload["data"][key] = value
+        path = "/tmp/brushflow_migration.json"
+        text = json.dumps(payload, ensure_ascii=False)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return schemas.Response(success=True, data={
+            "path": path,
+            "bytes": len(text.encode("utf-8")),
+            "keys": len(payload["data"]),
+            "tasks": len(payload["config"].get("tasks") or []),
+        })
+
+    def import_migration(self) -> schemas.Response:
+        """从 /tmp/brushflow_migration.json 导入旧插件配置、任务和台账。"""
+        import os
+        path = "/tmp/brushflow_migration.json"
+        if not os.path.exists(path):
+            return schemas.Response(success=False, message="迁移文件不存在")
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        cfg = payload.get("config") or {}
+        data = payload.get("data") or {}
+        # 全局设置
+        self._enabled = bool(cfg.get("enabled", True))
+        self._show_sidebar_nav = bool(cfg.get("show_sidebar_nav", True))
+        for field in GLOBAL_LIMIT_FIELDS:
+            setattr(self, f"_{field}", cfg.get(field))
+        for field in GLOBAL_DYNAMIC_DELETE_FIELDS:
+            setattr(self, f"_{field}", cfg.get(field))
+        self._upload_cfg = cfg.get("upload") if isinstance(cfg.get("upload"), dict) else (data.get("upload_cfg") or {})
+        self._prefilter_cfg = cfg.get("prefilter") if isinstance(cfg.get("prefilter"), dict) else (data.get("prefilter_cfg") or {"enabled": False})
+        self._random_cfg = cfg.get("random_fallback") if isinstance(cfg.get("random_fallback"), dict) else (data.get("random_cfg") or {"enabled": False})
+        # 任务配置
+        self._task_configs = {}
+        self._task_locks = {}
+        self._runtime = {}
+        for item in cfg.get("tasks") or []:
+            task = BrushTaskConfig(item)
+            self._task_configs[task.id] = task
+            self._task_locks[task.id] = threading.Lock()
+            self._runtime[task.id] = {"state": "idle", "operation": None, "last_error": None}
+        # 台账/统计/历史等持久化数据
+        imported = 0
+        for key, value in data.items():
+            try:
+                self.save_data(key, value)
+                imported += 1
+            except Exception as err:
+                logger.warning(f"迁移数据写入失败 {key}: {err}")
+        self._upload_engine = UploadEngine(self, self._upload_cfg)
+        self._save_config()
+        self._refresh_scheduler()
+        try:
+            os.replace(path, path + ".imported")
+        except Exception:
+            pass
+        return schemas.Response(success=True, data={
+            "tasks": len(self._task_configs),
+            "data_keys": imported,
+            "enabled": self._enabled,
+        })
+
+    def get_upload_selftest(self) -> schemas.Response:
+        """检查上传引擎的 CD2 grpcurl/Token/挂载点。"""
+        engine = getattr(self, "_upload_engine", None)
+        if not engine:
+            return schemas.Response(success=False, message="上传引擎未初始化")
+        try:
+            data = engine._cd2("GetMountPoints", timeout=30)
+            mounts = data.get("mountPoints") or []
+            return schemas.Response(success=True, data={
+                "grpc": engine._cd2_grpc,
+                "mounts": [{"name": m.get("name"), "mountPoint": m.get("mountPoint"),
+                            "sourceDir": m.get("sourceDir"), "isMounted": m.get("isMounted")} for m in mounts],
+            })
+        except Exception as err:
+            return schemas.Response(success=False, message=str(err)[:500])
+
+    def get_upload_records(self, limit: int = Query(50, ge=1, le=200)) -> schemas.Response:
+        """返回直传台账最近记录，用于核对精判/上传状态。"""
+        engine = getattr(self, "_upload_engine", None)
+        if not engine:
+            return schemas.Response(success=False, message="上传引擎未初始化")
+        state = engine.get_data("state_v2") or {}
+        rows = []
+        for h, rec in state.items():
+            if not isinstance(rec, dict):
+                continue
+            rows.append({
+                "hash": h, "name": rec.get("name"), "status": rec.get("status"),
+                "reason": rec.get("reason"), "title": rec.get("title"),
+                "target_name": rec.get("target_name"), "dst_dir": rec.get("dst_dir"),
+                "attempts": rec.get("attempts"), "ts": rec.get("ts"),
+            })
+        rows.sort(key=lambda x: x.get("ts") or 0, reverse=True)
+        return schemas.Response(success=True, data=rows[:limit])
+
+    def get_upload_status(self) -> schemas.Response:
+        """返回上传引擎当前状态摘要。"""
+        engine = getattr(self, "_upload_engine", None)
+        if not engine:
+            return schemas.Response(success=False, message="上传引擎未初始化")
+        state = engine.get_data("state_v2") or {}
+        from collections import Counter
+        return schemas.Response(success=True, data={
+            "enabled": engine.get_state(),
+            "dry_run": getattr(engine, "_dry_run", True),
+            "count": len(state),
+            "status": dict(Counter((rec or {}).get("status") for rec in state.values())),
+            "protected": len(engine.protected_hashes()),
+        })
+
+    def create_task(self, payload: BrushTaskPayload) -> schemas.Response:
+        """创建一个站点与下载器均独立的刷流任务"""
+        task_data = payload.model_dump()
+        task_data["id"] = uuid.uuid4().hex
+        task = BrushTaskConfig(task_data)
+        if not self._validate_task_reference(task):
+            return schemas.Response(success=False, message="站点或下载器配置无效")
+        self._task_configs[task.id] = task
+        self._task_locks[task.id] = threading.Lock()
+        self._runtime[task.id] = {"state": "idle", "operation": None, "last_error": None}
+        self._save_config()
+        self._refresh_scheduler()
+        return schemas.Response(success=True, data=self._build_task_detail(task.id))
+
+    def get_task_detail(
+        self,
+        task_id: str,
+        state: str = Query("active", pattern="^(active|deleted|all)$"),
+        page: int = Query(1, ge=1),
+        page_size: int = Query(50, ge=10, le=200),
+    ) -> schemas.Response:
+        """分页返回任务配置、统计、诊断记录和种子明细"""
+        if task_id not in self._task_configs:
+            return schemas.Response(success=False, message="刷流任务不存在")
+        return schemas.Response(
+            success=True,
+            data=self._build_task_detail(task_id, state=state, page=page, page_size=page_size),
+        )
+
+    def update_task(self, task_id: str, payload: BrushTaskPayload) -> schemas.Response:
+        """更新任务配置并保持原任务 ID 与历史数据关联"""
+        if task_id not in self._task_configs:
+            return schemas.Response(success=False, message="刷流任务不存在")
+        if self._is_task_busy(task_id):
+            return schemas.Response(success=False, message="任务正在执行，请稍后再修改")
+        task_data = payload.model_dump()
+        task_data["id"] = task_id
+        task = BrushTaskConfig(task_data)
+        if not self._validate_task_reference(task):
+            return schemas.Response(success=False, message="站点或下载器配置无效")
+        self._task_configs[task_id] = task
+        self._save_config()
+        self._refresh_scheduler()
+        return schemas.Response(success=True, data=self._build_task_detail(task_id))
+
+    def delete_task(self, task_id: str) -> schemas.Response:
+        """删除没有活跃种子的任务及其独立历史数据"""
+        task = self._task_configs.get(task_id)
+        if not task:
+            return schemas.Response(success=False, message="刷流任务不存在")
+        if self._is_task_busy(task_id):
+            return schemas.Response(success=False, message="任务正在执行，请稍后再删除")
+        torrents = self._get_task_data(task_id, "torrents") or {}
+        active_count = sum(1 for item in torrents.values() if not item.get("deleted"))
+        if active_count:
+            return schemas.Response(success=False, message="任务仍有活跃种子，请先处理后再删除")
+        self._task_configs.pop(task_id, None)
+        self._task_locks.pop(task_id, None)
+        self._runtime.pop(task_id, None)
+        for data_name in self.TASK_DATA_NAMES:
+            self.del_data(self._task_data_key(task_id, data_name))
+        self._save_config()
+        self._refresh_scheduler()
+        try:
+            # 删除接口不应被下载器网络请求阻塞，标签清理由后台线程完成。
+            ThreadHelper().submit(self._cleanup_unused_task_tag, task)
+        except Exception as err:
+            logger.warning(f"提交刷流任务标签清理失败：{str(err)}")
+        return schemas.Response(success=True, data=self._build_status_data())
+
+    def update_task_state(self, task_id: str, payload: BrushTaskStatePayload) -> schemas.Response:
+        """启用或暂停单个任务并更新对应宿主调度"""
+        task = self._task_configs.get(task_id)
+        if not task:
+            return schemas.Response(success=False, message="刷流任务不存在")
+        task.enabled = payload.enabled
+        self._save_config()
+        self._refresh_scheduler()
+        return schemas.Response(success=True, data=self._build_task_detail(task_id))
+
+    def run_task(self, task_id: str) -> schemas.Response:
+        """异步提交单个任务的立即刷流刷新"""
+        return self._submit_task_operation(task_id, "brush")
+
+    def check_task(self, task_id: str) -> schemas.Response:
+        """异步提交单个任务的立即状态检查"""
+        return self._submit_task_operation(task_id, "check")
+
+    def clear_task_data(self, task_id: str) -> schemas.Response:
+        """清除单个任务的统计、历史与托管记录"""
+        if task_id not in self._task_configs:
+            return schemas.Response(success=False, message="刷流任务不存在")
+        if self._is_task_busy(task_id):
+            return schemas.Response(success=False, message="任务正在执行，请稍后再清除")
+        for data_name in self.TASK_DATA_NAMES:
+            self._save_task_data(task_id, data_name, {} if data_name != "runs" else [])
+        return schemas.Response(success=True, data=self._build_task_detail(task_id))
+
+    @eventmanager.register(EventType.PluginReload)
+    def reload(self, event: Event) -> None:
+        """插件重载后重新注册动态 API 和任务调度"""
+        if event and event.event_data.get("plugin_id") == self.__class__.__name__:
+            register_plugin_api(plugin_id=self.__class__.__name__)
+            Scheduler().update_plugin_job(self.__class__.__name__)
+
+    def _current_config(self) -> Dict[str, Any]:
+        """返回插件当前可持久化配置快照"""
+        config = {
+            "schema_version": self.DATA_SCHEMA_VERSION,
+            "enabled": bool(getattr(self, "_enabled", False)),
+            "show_sidebar_nav": bool(getattr(self, "_show_sidebar_nav", True)),
+            "tasks": [task.to_dict() for task in getattr(self, "_task_configs", {}).values()],
+        }
+        config.update({field: getattr(self, f"_{field}", None) for field in GLOBAL_LIMIT_FIELDS})
+        config.update({field: getattr(self, f"_{field}", None) for field in GLOBAL_DYNAMIC_DELETE_FIELDS})
+        config["upload"] = getattr(self, "_upload_cfg", {}) or {}
+        config["prefilter"] = getattr(self, "_prefilter_cfg", {}) or {}
+        config["random_fallback"] = getattr(self, "_random_cfg", {}) or {}
+        return config
+
+    def _save_config(self) -> None:
+        """保存全局设置和全部任务配置"""
+        self.update_config(self._current_config())
+
+    def _refresh_scheduler(self) -> None:
+        """通知宿主按最新任务列表重建插件服务"""
+        try:
+            Scheduler().update_plugin_job(self.__class__.__name__)
+        except Exception as err:
+            logger.error(f"更新站点刷流调度失败：{str(err)}")
+
+    def _global_dynamic_delete_enabled(self) -> bool:
+        """返回全局动态删种开关与阈值是否同时有效"""
+        return bool(
+            getattr(self, "_global_proxy_delete", False)
+            and getattr(self, "_global_delete_size_range", None)
+        )
+
+    @staticmethod
+    def _validate_global_dynamic_delete_config(enabled: Any, size_range: Any) -> Tuple[bool, Optional[str]]:
+        """复用设置模型校验持久化或迁移得到的全局动态删种配置。"""
+        try:
+            payload = Brush2PanSettingsPayload.model_validate(
+                {
+                    "global_proxy_delete": enabled,
+                    "global_delete_size_range": size_range,
+                }
+            )
+        except ValueError as err:
+            logger.warning(f"全局动态删种配置无效，已自动关闭：{str(err)}")
+            return False, None
+        return payload.global_proxy_delete, payload.global_delete_size_range
+
+    @staticmethod
+    def _promotion_expiry_at(freedate_origin: Any, timezone_offset: float) -> Optional[datetime]:
+        """把站点促销截止时间换算为宿主时区中的实际到期时刻"""
+        if not freedate_origin:
+            return None
+        try:
+            freedate_text = str(freedate_origin).strip().replace("T", " ").removesuffix("Z")
+            site_expiry = datetime.strptime(freedate_text, "%Y-%m-%d %H:%M:%S")
+            local_expiry = site_expiry + timedelta(hours=timezone_offset)
+            return local_expiry.replace(tzinfo=ZoneInfo(settings.TZ))
+        except (TypeError, ValueError) as err:
+            logger.warning(f"解析促销截止时间失败：{str(err)}")
+            return None
+
+    def _next_promotion_expiry(self, task: BrushTaskConfig) -> Optional[datetime]:
+        """返回任务中下一项未完成下载的促销截止时间"""
+        if not task.del_no_free:
+            return None
+        now = datetime.now(ZoneInfo(settings.TZ))
+        expiries: List[datetime] = []
+        torrent_tasks = self._get_task_data(task.id, "torrents") or {}
+        for torrent_task in torrent_tasks.values():
+            if not isinstance(torrent_task, dict) or torrent_task.get("deleted"):
+                continue
+            if self._torrent_complete(torrent_task):
+                continue
+            expiry = self._promotion_expiry_at(torrent_task.get("freedate"), task.timezone_offset)
+            if expiry and expiry > now:
+                expiries.append(expiry)
+        return min(expiries) if expiries else None
+
+    def _check_promotion_expiry(self, task_id: str) -> None:
+        """在最近促销截止时等待当前操作结束，检查后重排下一截止任务"""
+        try:
+            self.check(task_id, wait_for_lock=True)
+        finally:
+            self._refresh_scheduler()
+
+    def _validate_task_reference(self, task: BrushTaskConfig, notify: bool = True) -> bool:
+        """校验任务引用的私有站点和下载器是否仍然存在"""
+        site = SiteOper().get(task.site_id)
+        downloader_configs = DownloaderHelper().get_configs()
+        valid = bool(
+            site
+            and not getattr(site, "public", False)
+            and task.downloader
+            and task.downloader in downloader_configs
+        )
+        if notify and not valid:
+            self._log_and_notify_error(f"刷流任务 [{task.name}] 引用的站点或下载器不存在")
+        return valid
+
+    @staticmethod
+    def _torrent_has_tag(torrent: Any, tag: str) -> bool:
+        """判断 qBittorrent 种子是否仍绑定指定标签"""
+        if not isinstance(torrent, dict):
+            return False
+        tags = {
+            item.strip()
+            for item in str(torrent.get("tags") or "").split(",")
+            if item.strip()
+        }
+        return tag in tags
+
+    @staticmethod
+    def _delete_qbittorrent_tags(service: Any, tags: Union[str, List[str]]) -> bool:
+        """删除 qBittorrent 全局标签定义，不调用需要种子 Hash 的 removeTags。"""
+        client = getattr(getattr(service, "instance", None), "qbc", None)
+        if not client or not tags:
+            return False
+        client.torrents_delete_tags(tags=tags)
         return True
 
-    def _imdb_download(self, ds, tmp) -> None:
-        logger.info("刷流直传：开始下载 IMDb 数据集（约 221MB）")
-        with requests.get(IMDB_DATASET_URL, stream=True, timeout=(20, 180), proxies=self._proxies()) as r:
-            r.raise_for_status()
-            total = int(r.headers.get("Content-Length") or 0)
-            got = 0
-            mark = 0
-            with open(tmp, "wb") as f:
-                for chunk in r.iter_content(1024 * 1024):
-                    if not chunk:
-                        continue
-                    f.write(chunk)
-                    got += len(chunk)
-                    if got - mark >= 30 * 1024 * 1024:
-                        mark = got
-                        logger.info(f"刷流直传：IMDb 数据集 {got/1024/1024:.0f}/{total/1024/1024:.0f}MB")
-        tmp.replace(ds)
-        logger.info("刷流直传：IMDb 数据集下载完成")
-
-    def _imdb_update(self, force: bool = False) -> None:
-        if not self._imdb_lock.acquire(blocking=False):
-            logger.info("刷流直传：IMDb 更新已在进行，跳过重复任务")
+    def _cleanup_unused_task_tag(
+        self,
+        task: BrushTaskConfig,
+        torrents: Optional[List[Any]] = None,
+    ) -> None:
+        """仅删除不再被任何 qBittorrent 种子使用的任务唯一标签"""
+        if not task or not task.downloader:
             return
         try:
-            self._imdb_update_locked(force=force)
-        finally:
-            self._imdb_lock.release()
+            helper = DownloaderHelper()
+            service = helper.get_service(name=task.downloader)
+            if not service or not service.instance or not helper.is_downloader("qbittorrent", service=service):
+                return
+            if torrents is None:
+                torrents, error = service.instance.get_torrents()
+                if error:
+                    logger.warning(f"清理刷流任务 [{task.name}] 标签时获取下载器种子失败")
+                    return
+            if any(self._torrent_has_tag(torrent, task.brush_tag) for torrent in torrents or []):
+                return
+            if self._delete_qbittorrent_tags(service, task.brush_tag):
+                logger.info(f"清理刷流任务 [{task.name}] 未使用标签：{task.brush_tag}")
+        except Exception as err:
+            # 标签清理失败不应影响刷流检查或任务删除主流程。
+            logger.warning(f"清理刷流任务 [{task.name}] 标签失败：{str(err)}")
 
-    def _imdb_update_locked(self, force: bool = False) -> None:
-        d = self._imdb_dir()
-        d.mkdir(parents=True, exist_ok=True)
-        ds = d / "title.basics.tsv.gz"
-        tmp = d / "title.basics.tsv.part"
-        fresh = ds.exists() and (time.time() - ds.stat().st_mtime) < IMDB_MAX_AGE_DAYS * 86400
-        if fresh and not force:
-            logger.info("刷流直传：IMDb 数据集仍在有效期内，跳过下载，仅重建索引")
-        else:
-            self._imdb_download(ds, tmp)
-        logger.info("刷流直传：构建 IMDb Adult 索引")
-        adult = set()
-        n = 0
-        with gzip.open(ds, "rt", encoding="utf-8", errors="ignore") as f:
-            f.readline()
-            for line in f:
-                parts = line.rstrip("\n").split("\t")
-                if len(parts) < 9:
+    def _cleanup_unused_task_tags(self) -> None:
+        """扫描全部 qBittorrent 下载器，清理历史遗留的刷流唯一标签"""
+        try:
+            helper = DownloaderHelper()
+            downloader_names = set(helper.get_configs().keys())
+            for downloader_name in downloader_names:
+                service = helper.get_service(name=downloader_name)
+                if not service or not service.instance or not helper.is_downloader("qbittorrent", service=service):
                     continue
-                n += 1
-                if parts[4] == "1" or "Adult" in parts[8].split(","):
-                    adult.add(parts[0])
-        with open(d / "adult.tsv", "w", encoding="utf-8") as f:
-            f.write("\n".join(sorted(adult)))
-        (d / "meta.json").write_text(json.dumps(
-            {"updated": time.time(), "count": len(adult), "titles": n,
-             "dataset_bytes": ds.stat().st_size}, ensure_ascii=False), encoding="utf-8")
-        self._imdb_adult_cache = adult
-        logger.info(f"刷流直传：IMDb 索引完成 Adult={len(adult)} / titles={n}")
+                client = getattr(service.instance, "qbc", None)
+                if not client:
+                    continue
+                all_tags = [str(tag).strip() for tag in client.torrents_tags() or [] if str(tag).strip()]
+                task_tags = [tag for tag in all_tags if tag.startswith("刷流-")]
+                if not task_tags:
+                    continue
+                torrents, error = service.instance.get_torrents()
+                if error:
+                    logger.warning(f"扫描下载器 [{downloader_name}] 刷流标签时获取种子失败")
+                    continue
+                used_tags = {
+                    tag
+                    for torrent in torrents or []
+                    for tag in {
+                        item.strip()
+                        for item in str(torrent.get("tags") or "").split(",")
+                        if item.strip()
+                    }
+                }
+                unused_tags = [tag for tag in task_tags if tag not in used_tags]
+                if unused_tags and self._delete_qbittorrent_tags(service, unused_tags):
+                    logger.info(f"清理下载器 [{downloader_name}] 未使用刷流标签：{','.join(unused_tags)}")
+        except Exception as err:
+            logger.warning(f"扫描清理历史刷流标签失败：{str(err)}")
 
-    def _imdb_set(self):
-        if not self._imdb_status()["index"]:
-            return None
-        cached = getattr(self, "_imdb_adult_cache", None)
-        if cached is None:
-            try:
-                cached = set((self._imdb_dir() / "adult.tsv").read_text(encoding="utf-8").split())
-            except Exception:
-                return None
-            self._imdb_adult_cache = cached
-        return cached
-
-    def _imdb_adult(self, imdb_id):
-        if not imdb_id:
-            return None
-        st = self._imdb_set()
-        return None if st is None else (imdb_id in st)
-
-    def _imdb_adult_check(self, tmdb: dict):
-        """用 IMDb 数据集的 Adult 类型/isAdult 标记判断色情片。
-        返回 (reject, reason, kind)；kind: adult/ok/disabled/no_id/not_ready/error"""
-        if not getattr(self, "_imdb_enabled", True):
-            return None, "IMDb 过滤未启用", "disabled"
-        imdb_id = None
-        try:
-            r = requests.get(f"https://api.themoviedb.org/3/movie/{tmdb.get('id')}/external_ids",
-                             params={"api_key": self._tmdb_key}, timeout=20, proxies=self._proxies())
-            if r.status_code == 200:
-                imdb_id = (r.json() or {}).get("imdb_id")
-            else:
-                return None, f"IMDb 查询失败 HTTP {r.status_code}", "error"
-        except Exception as e:  # noqa: BLE001
-            return None, f"IMDb 查询失败: {e}", "error"
-        if not imdb_id:
-            return None, "无 IMDb ID", "no_id"
-        st = self._imdb_status()
-        if not st["index"]:
-            self._imdb_ensure(background=True)
-            return None, "IMDb 索引未就绪（后台构建中）", "not_ready"
-        adult_set = self._imdb_set()
-        if adult_set is None:
-            return None, "IMDb 索引读取失败", "error"
-        bad = imdb_id in adult_set
-        if bad:
-            return True, f"成人影片（IMDb Adult {imdb_id}，口径：排除）", "adult"
-        return False, f"IMDb {imdb_id} 非成人", "ok"
-
-    def _genre_check(self, tmdb: dict, is_tv: bool = False):
-        """题材/分级口径：排除恐怖(27)、惊悚(53)；类型为空视为未知直接拒；adult=true 拒。"""
-        detail = self._tmdb_detail(tmdb.get("id"), is_tv)
-        if detail is None:
-            return False, "题材未知（TMDB 详情获取失败）", {}
-        if detail.get("adult"):
-            return False, "TMDB 成人标记（疑似色情，口径：排除）", detail
-        genres = detail.get("genres") or []
-        ids = [g.get("id") for g in genres if isinstance(g, dict)]
-        names = [g.get("name") for g in genres if isinstance(g, dict) and g.get("name")]
-        if not ids:
-            return False, "题材未知（TMDB 无类型，口径：排除）", detail
-        bad = [BAD_GENRE_IDS[i] for i in ids if i in BAD_GENRE_IDS]
-        if bad:
-            return False, f"题材排除（{'/'.join(bad)}）", detail
-        return True, "题材通过（" + "/".join(names) + "）", detail
-
-    @staticmethod
-    def _norm_title(x: str) -> str:
-        return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", (x or "").lower())
-
-    def _tmdb_search_one(self, title: str, year: Optional[int], is_tv: bool) -> Optional[dict]:
-        self._tmdb_transient = False
-        path = "search/tv" if is_tv else "search/movie"
-        params = {"api_key": self._tmdb_key, "query": title, "language": "zh-CN"}
-        if year:
-            params["first_air_date_year" if is_tv else "year"] = year
-        try:
-            r = requests.get("https://api.themoviedb.org/3/" + path, params=params,
-                             timeout=20, proxies=self._proxies())
-            data = r.json()
-            results = data.get("results") or []
-            if not results:
-                params.pop("year", None)
-                params.pop("first_air_date_year", None)
-                r = requests.get("https://api.themoviedb.org/3/" + path, params=params,
-                                 timeout=20, proxies=self._proxies())
-                results = r.json().get("results") or []
-            want = self._norm_title(title)
-            best = None      # (score, item)
-            fallback = None  # 同年份、搜索排名靠前的结果（标题译名/原名无法直接比对时兜底）
-            for item in results:
-                name = item.get("title") or item.get("name") or ""
-                orig = item.get("original_title") or item.get("original_name") or ""
-                date = item.get("release_date") or item.get("first_air_date") or ""
-                ry = int(date[:4]) if date[:4].isdigit() else None
-                score = 0
-                if want and (self._norm_title(name) == want or (orig and self._norm_title(orig) == want)):
-                    score = 10
-                else:
-                    # 模糊：包含关系（副标题/长标题）或英文词元重叠
-                    for cand in (name, orig):
-                        cn = self._norm_title(cand)
-                        if not cn or not want:
-                            continue
-                        if len(want) >= 6 and (want in cn or cn in want):
-                            ratio = min(len(want), len(cn)) / max(len(want), len(cn))
-                            if ratio >= 0.5:
-                                score = max(score, 6)
-                                break
-                    if score == 0:
-                        qt = set(re.findall(r"[a-z0-9]+", (title or "").lower()))
-                        nt = set(re.findall(r"[a-z0-9]+", (name + " " + orig).lower()))
-                        if qt and nt:
-                            j = len(qt & nt) / len(qt | nt)
-                            if j >= 0.7:
-                                score = 5
-                if year and ry == year:
-                    score += 5
-                elif year and ry and abs(ry - year) <= 1:
-                    score += 2
-                if score >= 6 and (best is None or score > best[0]):
-                    best = (score, item)
-                if fallback is None and year and ry == year and len((title or "").strip()) >= 6:
-                    fallback = item
-            if best:
-                return best[1]
-            return fallback
-        except Exception as e:  # noqa: BLE001
-            self._tmdb_transient = True
-            logger.warning(f"刷流直传：TMDB 查询失败 {title}: {e}")
-            return None
-
-    SUB_EXT = {".srt", ".ass", ".ssa", ".sup", ".sub", ".idx"}
-
-    @staticmethod
-    def _cjk(text: str) -> bool:
-        return bool(re.search(r"[\u4e00-\u9fff]", text or ""))
-
-    def _has_chs_cached(self, video: dict, files: List[Any], meta: Optional[dict] = None) -> Tuple[bool, str]:
-        path = self._video_path(video)
-        cache = getattr(self, "_chs_cache", None)
-        if cache is None:
-            cache = self._chs_cache = {}
-        if path in cache:
-            return cache[path]
-        result = self._has_chs(video, files, meta)
-        if "执行失败" not in result[1] and "检测失败" not in result[1]:
-            cache[path] = result
-        return result
-
-    def _sub_text_sample(self, path: str, stream_index: int) -> str:
-        """从指定字幕流抽文本（srt），用于判断是否真的含中文。"""
-        ffmpeg = shutil.which("ffmpeg") or "/usr/local/bin/ffmpeg"
-        try:
-            r = subprocess.run([ffmpeg, "-v", "quiet", "-nostdin", "-i", path,
-                                "-map", f"0:{stream_index}", "-t", "60", "-f", "srt", "-"],
-                               capture_output=True, timeout=30)
-        except Exception:
-            return ""
-        raw = r.stdout or b""
-        for enc in ("utf-8", "utf-16", "gbk"):
-            try:
-                txt = raw.decode(enc, "ignore")
-            except Exception:
+    def _migrate_legacy_config(self, config: dict) -> List[dict]:
+        """把旧全局配置和站点覆盖 JSON 拆分为一站点一任务"""
+        overrides = self._parse_legacy_site_overrides(config)
+        tasks: List[dict] = []
+        for site_id in config.get("brushsites") or []:
+            site = SiteOper().get(site_id)
+            if not site or getattr(site, "public", False):
                 continue
-            if txt.strip():
-                return txt[:200000]
-        return ""
-
-    def _sub_streams(self, path: str) -> List[dict]:
-        ffprobe = shutil.which("ffprobe") or "/usr/local/bin/ffprobe"
-        try:
-            r = subprocess.run(
-                [ffprobe, "-v", "quiet", "-print_format", "json", "-show_streams",
-                 "-select_streams", "s", path],
-                capture_output=True, text=True, timeout=60)
-            return json.loads(r.stdout or "{}").get("streams", []) or []
-        except Exception:
-            return []
-
-    def _has_chs(self, video: dict, files: List[Any], meta: Optional[dict] = None) -> Tuple[bool, str]:
-        """判断是否含中字：外挂字幕（解码后验中文）→ 文件名标注 → 内嵌流逐条验内容。"""
-        name = video.get("name", "")
-        path = self._video_path(video)
-        for f in files:
-            fname = getattr(f, "name", "")
-            if os.path.splitext(fname)[1].lower() in self.SUB_EXT:
-                try:
-                    blob = open(os.path.join(self._save_prefix, fname.lstrip("/")), "rb").read(262144)
-                except Exception:
-                    continue
-                for enc in ("utf-8", "utf-16", "gbk"):
-                    try:
-                        if self._cjk(blob.decode(enc, "ignore")):
-                            return True, f"外挂中文字幕 {os.path.basename(fname)}"
-                    except Exception:
-                        continue
-        if re.search(r"(中字|中文字幕|简繁|简中|繁中|简体|繁体|CHS|CHT|Chinese)", name, re.I):
-            return True, "文件名标注中字"
-        streams = self._sub_streams(path)
-        if not streams:
-            return False, "未发现中文字幕（无外挂、无内嵌字幕流）"
-        text_codecs = {"subrip", "ass", "ssa", "webvtt", "mov_text", "srt", "text"}
-        image_codecs = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"}
-        forced_cjk = False
-        def _meta(st):
-            tags = st.get("tags") or {}
-            lang = str(tags.get("language") or "").lower()
-            title = str(tags.get("title") or "")
-            disp = st.get("disposition") or {}
-            forced = bool(disp.get("forced") or 0)
-            codec = st.get("codec_name") or ""
-            tagged = (lang in ("chi", "zho", "zh", "cmn", "yue", "chs", "cht") or
-                      bool(re.search(r"(中|简|繁|CHS|CHT|Chinese)", title, re.I)))
-            return lang, title, forced, codec, tagged
-        # 第一优先：语言/标题标了中文的文本字幕；其次才抽 1~2 条无语言标记文本字幕
-        text_streams = [st for st in streams if (st.get("codec_name") or "") in text_codecs]
-        tagged_text = [st for st in text_streams if _meta(st)[4]]
-        untagged_text = [st for st in text_streams if not _meta(st)[4]]
-        for st in tagged_text:
-            lang, title, forced, codec, _ = _meta(st)
-            idx = st.get("index")
-            sample = self._sub_text_sample(path, idx) if isinstance(idx, int) else ""
-            has_cjk = bool(re.search(r"[\u4e00-\u9fff]{2,}", sample or ""))
-            if has_cjk:
-                if forced:
-                    forced_cjk = True
-                    continue
-                return True, f"内嵌文本中字 {lang or title or codec}"
-        for st in untagged_text[:2]:
-            lang, title, forced, codec, _ = _meta(st)
-            idx = st.get("index")
-            sample = self._sub_text_sample(path, idx) if isinstance(idx, int) else ""
-            if re.search(r"[\u4e00-\u9fff]{2,}", sample or ""):
-                if forced:
-                    forced_cjk = True
-                    continue
-                return True, f"内嵌文本字幕含中文（{codec}）"
-        for st in streams:
-            lang, title, forced, codec, tagged = _meta(st)
-            if codec in image_codecs and tagged:
-                if forced:
-                    forced_cjk = True
-                    continue
-                return True, f"内嵌图形中字 {lang or title or codec}"
-        if forced_cjk:
-            return False, "仅有强制/特效字幕（非完整中字）"
-        return False, f"内嵌字幕 {len(streams)} 条，但未检出中文"
-
-    def _video_path(self, video: dict) -> str:
-        name = video.get("name") or ""
-        if os.path.isabs(name):
-            return name
-        return os.path.join(self._save_prefix, name.lstrip("/"))
-
-    def _stream_detail(self, video: dict) -> dict:
-        path = self._video_path(video)
-        ffprobe = shutil.which("ffprobe") or "/usr/local/bin/ffprobe"
-        out = {"audio": [], "video": []}
-        try:
-            r = subprocess.run([ffprobe, "-v", "quiet", "-print_format", "json",
-                                "-show_format", "-show_streams", path],
-                               capture_output=True, text=True, timeout=60)
-            raw = json.loads(r.stdout or "{}")
-            try:
-                out["duration"] = float((raw.get("format") or {}).get("duration") or 0) or None
-            except Exception:
-                out["duration"] = None
-            for st in raw.get("streams", []):
-                info = {k: st.get(k) for k in ("index", "codec_name", "profile", "channels",
-                                                "channel_layout", "sample_rate", "bit_rate",
-                                                "pix_fmt", "color_transfer", "color_primaries", "width", "height")
-                        if st.get(k) is not None}
-                info["default"] = bool(((st.get("disposition") or {}).get("default")) or 0)
-                if st.get("codec_type") == "audio":
-                    out["audio"].append(info)
-                elif st.get("codec_type") == "video":
-                    out["video"].append(info)
-        except Exception as e:  # noqa: BLE001
-            out["error"] = str(e)
-        return out
-
-    def _audio_check(self, video: dict) -> Tuple[bool, str]:
-        """带缓存的音轨检测（同一文件只探测一次，失败不缓存）。"""
-        path = self._video_path(video)
-        cache = getattr(self, "_probe_cache", None)
-        if cache is None:
-            cache = self._probe_cache = {}
-        if path in cache:
-            return cache[path]
-        result = self._audio_check_raw(video)
-        if "检测失败" not in result[1]:
-            cache[path] = result
-        return result
-
-    def _audio_check_raw(self, video: dict) -> Tuple[bool, str]:
-        """读实际音频流（default 轨优先）：TrueHD / DTS 拒绝。"""
-        path = self._video_path(video)
-        ffprobe = shutil.which("ffprobe") or "/usr/local/bin/ffprobe"
-        try:
-            r = subprocess.run(
-                [ffprobe, "-v", "quiet", "-print_format", "json", "-show_streams",
-                 "-select_streams", "a", path],
-                capture_output=True, text=True, timeout=60)
-            if r.returncode != 0:
-                return False, f"音轨检测失败（ffprobe rc={r.returncode}）"
-            streams = json.loads(r.stdout or "{}").get("streams", [])
-        except Exception as e:  # noqa: BLE001
-            return False, f"音轨检测失败: {e}"
-        if not streams:
-            return False, "未发现音频流"
-        # 优先按播放器实际会选的 default 轨判断；没有 default 标记才退回第一条
-        default_streams = [s for s in streams if ((s.get("disposition") or {}).get("default"))]
-        st = default_streams[0] if default_streams else streams[0]
-        try:
-            channels = int(st.get("channels") or 0)
-        except Exception:
-            channels = 0
-        codec = str(st.get("codec_name") or "?")
-        profile = str(st.get("profile") or "")
-        tag = f"{codec} {channels}ch" if channels else codec
-        codec_l = codec.lower()
-        profile_l = profile.lower()
-        if codec_l == "truehd" or "truehd" in profile_l:
-            return False, f"实际音轨 TrueHD（{profile or codec}，播放兼容性差，口径：排除）"
-        if codec_l.startswith("dts") or codec_l == "dca":
-            return False, f"实际音轨 DTS（{profile or codec}，播放兼容性差，口径：排除）"
-        if channels == 0:
-            return False, f"音轨声道未知（{codec}）"
-        return True, f"音轨 {tag}（通过）"
-
-    def _judge(self, meta: dict, video: dict, chs_ok: bool = True, chs_reason: str = "") -> Tuple[bool, str]:
-        name = video.get("name", "")
-        nl = name.lower()
-        size_mb = (video.get("size") or 0) / 1024 / 1024
-        if meta["is_tv"]:
-            return False, "剧集（口径：不收剧集）"
-        if "/bdmv/" in nl or nl.endswith(".m2ts") or nl.endswith(".iso") or "bdmv" in nl:
-            return False, "蓝光原盘（口径：不收）"
-        if not re.search(r"(?i)(1080p|2160p)", name):
-            return False, "非 1080p/2160p"
-        if AUDIO_BAD.search(name):
-            return False, "TrueHD/DTS 音轨（播放兼容性口径：排除）"
-        if size_mb < self._min_size_mb:
-            return False, f"文件过小 {size_mb:.0f}MB < {self._min_size_mb}MB"
-        if "sample" in nl:
-            return False, "sample"
-        if self._require_chs and not chs_ok:
-            return False, f"无中字（{chs_reason}）"
-        return True, "通过（中字✓）"
+            task_data = {field: config.get(field) for field in TASK_CONFIG_FIELDS if field in config}
+            site_override = overrides.get(site.name, {})
+            task_data.update(site_override)
+            # 旧版会把全局时区小时数转换成分钟后再次持久化，站点覆盖 JSON 则始终保留小时数。
+            if "timezone_offset" not in site_override:
+                timezone_offset = BrushTaskConfig._parse_number(config.get("timezone_offset")) or 0
+                task_data["timezone_offset"] = float(timezone_offset) / 60
+            task_data.update(
+                {
+                    "id": uuid.uuid4().hex,
+                    "name": site.name,
+                    "site_id": site.id,
+                    "enabled": True,
+                    "brush_interval": 10,
+                    "check_interval": 5,
+                }
+            )
+            tasks.append(BrushTaskConfig(task_data).to_dict())
+        return tasks
 
     @staticmethod
-    def _build_names(meta: dict, tmdb: dict, video: dict) -> Tuple[int, str, str]:
-        title = (tmdb.get("title") or tmdb.get("name") or meta["title"]).strip()
-        date = tmdb.get("release_date") or tmdb.get("first_air_date") or ""
-        year = int(date[:4]) if date[:4].isdigit() else meta["year"]
-        fmt = meta["resolution"] or "1080p"
-        ext = os.path.splitext(video.get("name", ""))[1].lower()
-        if ext not in VIDEO_EXT:
-            ext = ".mkv"
-        folder = f"{title} ({year})"
-        fname = f"{title} ({year}) - {fmt}{ext}"
-        return year, folder, fname
-
-    # ---------------- 主流程 ----------------
-    def _qb_client(self):
+    def _parse_legacy_site_overrides(config: dict) -> Dict[str, dict]:
+        """解析旧版允许注释的站点覆盖 JSON"""
+        if not config.get("enable_site_config") or not config.get("site_config"):
+            return {}
         try:
-            services = self._downloader_helper.get_services(type_filter="qbittorrent") or {}
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"刷流直传：读取下载器失败: {e}")
-            return None
-        if not services:
-            return None
-        chosen = None
-        for svc in services.values():
-            if getattr(getattr(svc, "config", None), "default", False):
-                chosen = svc
-                break
-        chosen = chosen or next(iter(services.values()))
-        conf = getattr(getattr(chosen, "config", None), "config", None) or {}
-        host = conf.get("host") or ""
-        if not host:
-            return None
-        try:
-            import qbittorrentapi
-            return qbittorrentapi.Client(host=host, username=conf.get("username"),
-                                         password=conf.get("password"))
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"刷流直传：连接 QB 失败: {e}")
-            return None
-
-    def _select_video(self, files):
-        """从文件列表里挑主视频：剔除样片/花絮/小文件，识别剧集/多碟/原盘。
-        返回 (video_attr, code, count)；code: ok / no_files / tv / multi / aux_only / disc
-        """
-        vids = [f for f in files
-                if os.path.splitext(getattr(f, "name", ""))[1].lower() in VIDEO_EXT
-                and (getattr(f, "progress", 0) or 0) >= 0.999]
-        if not vids:
-            return None, "no_files", 0
-        if all(_is_disc(getattr(f, "name", "") or "") for f in vids):
-            return None, "disc", len(vids)
-        vids = [f for f in vids if not _is_disc(getattr(f, "name", "") or "")]
-        if not vids:
-            return None, "no_files", 0
-        main = max(vids, key=lambda f: getattr(f, "size", 0) or 0)
-        main_size = getattr(main, "size", 0) or 0
-        aux = []
-        rest = []
-        for f in vids:
-            if f is main:
+            content = re.sub(r"//.*?(?:\n|$)", "", str(config.get("site_config"))).strip()
+            rows = json.loads(content)
+        except (TypeError, ValueError) as err:
+            logger.error(f"解析旧版站点独立配置失败：{str(err)}")
+            return {}
+        overrides: Dict[str, dict] = {}
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or not row.get("sitename"):
                 continue
-            size = getattr(f, "size", 0) or 0
-            if _is_aux(getattr(f, "name", "") or "") or (main_size and size < main_size * 0.05):
-                aux.append(f)
-            else:
-                rest.append(f)
-        if _is_aux(getattr(main, "name", "") or "") and not rest:
-            return None, "aux_only", len(vids)
-        if EP_TOKEN_RE.search(os.path.basename(main.name)) or re.search(r"(?i)S\d{2,3}(E\d{1,3})?", main.name):
-            return None, "tv", len(vids) - len(aux)
-        if rest:
-            return None, "multi", len(vids) - len(aux)
-        return main, "ok", len(aux)
+            overrides[str(row["sitename"])] = {
+                key: row[key] for key in LEGACY_SITE_OVERRIDE_FIELDS if key in row
+            }
+        return overrides
 
-    def _media_duration(self, video: dict) -> Optional[float]:
-        path = os.path.join(self._save_prefix, (video.get("name") or "").lstrip("/"))
-        ffprobe = shutil.which("ffprobe") or "/usr/local/bin/ffprobe"
-        try:
-            r = subprocess.run([ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", path],
-                               capture_output=True, text=True, timeout=60)
-            if r.returncode != 0:
-                return None
-            dur = float(json.loads(r.stdout or "{}").get("format", {}).get("duration") or 0)
-            return dur or None
-        except Exception:
-            return None
-
-    def _schedule_retry(self, state: dict, h: str, name: str, reason: str) -> str:
-        rec = state.get(h) or {}
-        attempts = int(rec.get("attempts") or getattr(self, "_retry_attempts", 0) or 0) + 1
-        if attempts > MAX_RETRY:
-            state[h] = {"status": "review", "name": name,
-                        "reason": f"重试失败：{reason}", "attempts": attempts, "ts": time.time()}
-            logger.info(f"刷流直传：REJECT {name} → 重试失败：{reason}")
-            return "review"
-        delay = RETRY_DELAYS[min(attempts - 1, len(RETRY_DELAYS) - 1)]
-        state[h] = {"status": "retry", "name": name, "reason": reason,
-                    "attempts": attempts, "next_ts": time.time() + delay, "ts": time.time()}
-        logger.info(f"刷流直传：RETRY {name} → {reason}（第{attempts}次，{delay}s 后）")
-        return "retry"
-
-    def _copy_task_of(self, src: str, dst: str) -> Optional[dict]:
-        try:
-            tasks = self._cd2("GetCopyTasks").get("copyTasks", []) or []
-        except Exception:
-            return None
+    def _migrate_legacy_data(self) -> None:
+        """按站点把旧全局种子、归档和未托管记录迁移到任务命名空间"""
+        if (self.get_data("task_data_schema_version") or 0) >= self.DATA_SCHEMA_VERSION:
+            return
+        tasks = list(self._task_configs.values())
+        by_site_id = {str(task.site_id): task for task in tasks}
+        by_site_name = {
+            self._get_site_name(task.site_id): task for task in tasks if self._get_site_name(task.site_id)
+        }
+        for data_name in ("torrents", "archived", "unmanaged"):
+            legacy_rows = self.get_data(data_name) or {}
+            buckets: Dict[str, dict] = {task.id: {} for task in tasks}
+            for item_id, item in legacy_rows.items() if isinstance(legacy_rows, dict) else []:
+                task = by_site_id.get(str(item.get("site"))) or by_site_name.get(item.get("site_name"))
+                if not task and len(tasks) == 1:
+                    task = tasks[0]
+                if not task:
+                    continue
+                migrated_item = dict(item)
+                migrated_item.update({"task_id": task.id, "task_name": task.name})
+                buckets[task.id][item_id] = migrated_item
+            for task_id, rows in buckets.items():
+                current = self._get_task_data(task_id, data_name)
+                if not current and rows:
+                    self._save_task_data(task_id, data_name, rows)
         for task in tasks:
-            if task.get("sourcePath") == src and task.get("destPath") == dst:
-                return task
+            self._recalculate_statistics(task.id)
+            if self._get_task_data(task.id, "download_failures") is None:
+                self._save_task_data(task.id, "download_failures", {})
+        self.save_data("task_data_schema_version", self.DATA_SCHEMA_VERSION)
+
+    def _migrate_torrent_identity_data(self) -> None:
+        """移除任务记录中未参与业务判断的旧 IMDb ID 字段。"""
+        for task in self._task_configs.values():
+            for data_name in ("torrents", "archived", "unmanaged"):
+                rows = self._get_task_data(task.id, data_name)
+                if not isinstance(rows, dict):
+                    continue
+                changed = False
+                for item in rows.values():
+                    if isinstance(item, dict) and "imdbid" in item:
+                        item.pop("imdbid", None)
+                        changed = True
+                if changed:
+                    self._save_task_data(task.id, data_name, rows)
+
+    @staticmethod
+    def _get_site_name(site_id: int) -> Optional[str]:
+        """按站点 ID 获取名称并兼容已删除站点"""
+        site = SiteOper().get(site_id)
+        return site.name if site else None
+
+    @contextmanager
+    def _task_scope(self, task_id: str) -> Iterator[BrushTaskConfig]:
+        """在当前线程中绑定任务上下文，供深层核心逻辑读取"""
+        previous = getattr(self._task_context, "task_id", None)
+        self._task_context.task_id = task_id
+        try:
+            task = self._task_configs.get(task_id)
+            if not task:
+                raise KeyError(f"刷流任务不存在：{task_id}")
+            yield task
+        finally:
+            if previous is None:
+                if hasattr(self._task_context, "task_id"):
+                    delattr(self._task_context, "task_id")
+            else:
+                self._task_context.task_id = previous
+
+    @contextmanager
+    def _all_task_locks_scope(self) -> Iterator[None]:
+        """按任务 ID 顺序锁定全部任务，保护跨任务删种的数据一致性"""
+        acquired_locks: List[threading.Lock] = []
+        try:
+            for task_id in sorted(self._task_configs):
+                task_lock = self._task_locks.setdefault(task_id, threading.Lock())
+                task_lock.acquire()
+                acquired_locks.append(task_lock)
+            yield
+        finally:
+            for task_lock in reversed(acquired_locks):
+                task_lock.release()
+
+    def _get_task_config(self, task_id: Optional[str] = None) -> Optional[BrushTaskConfig]:
+        """获取显式任务或当前线程绑定的任务配置"""
+        resolved_id = task_id or getattr(self._task_context, "task_id", None)
+        return self._task_configs.get(resolved_id) if resolved_id else None
+
+    def __get_brush_config(self, sitename: str = None) -> Optional[BrushTaskConfig]:
+        """兼容核心逻辑获取当前任务配置"""
+        task = self._get_task_config()
+        if task or not sitename:
+            return task
+        return next(
+            (item for item in self._task_configs.values() if self._get_site_name(item.site_id) == sitename),
+            None,
+        )
+
+    @staticmethod
+    def _task_data_key(task_id: str, data_name: str) -> str:
+        """生成任务独立的插件数据键"""
+        return f"task.{task_id}.{data_name}"
+
+    def _get_task_data(self, task_id: str, data_name: str) -> Any:
+        """读取指定任务的独立持久化数据"""
+        return self.get_data(self._task_data_key(task_id, data_name))
+
+    def _save_task_data(self, task_id: str, data_name: str, value: Any) -> None:
+        """保存指定任务的独立持久化数据"""
+        self.save_data(self._task_data_key(task_id, data_name), value)
+
+    def _current_task_data(self, data_name: str, default: Any = None) -> Any:
+        """读取当前线程任务的数据并提供缺省值"""
+        task = self._get_task_config()
+        if not task:
+            return default
+        value = self._get_task_data(task.id, data_name)
+        return default if value is None else value
+
+    def _save_current_task_data(self, data_name: str, value: Any) -> None:
+        """保存当前线程任务的数据"""
+        task = self._get_task_config()
+        if task:
+            self._save_task_data(task.id, data_name, value)
+
+    def _submit_task_operation(self, task_id: str, operation: str) -> schemas.Response:
+        """校验运行条件后把手动操作提交到宿主线程池"""
+        task = self._task_configs.get(task_id)
+        if not task:
+            return schemas.Response(success=False, message="刷流任务不存在")
+        if not self.get_state() or not task.enabled:
+            return schemas.Response(success=False, message="插件或任务未启用")
+        if not self._mark_task_queued(task_id, operation):
+            return schemas.Response(success=False, message="任务已有操作正在执行")
+        target = self.brush if operation == "brush" else self.check
+        try:
+            ThreadHelper().submit(target, task_id)
+        except Exception as err:
+            self._set_runtime(task_id, state="idle", operation=None, last_error=str(err))
+            logger.error(f"提交刷流任务 [{task.name}] 失败：{str(err)}")
+            return schemas.Response(success=False, message="任务提交失败")
+        return schemas.Response(success=True, message="任务已提交", data=self._task_summary(task_id))
+
+    def _is_task_busy(self, task_id: str) -> bool:
+        """判断任务是否已经排队或正在执行，保护运行中的配置与数据"""
+        task_lock = self._task_locks.get(task_id)
+        with self._runtime_lock:
+            runtime = self._runtime.get(task_id, {})
+            return bool(
+                runtime.get("state") in {"queued", "running"}
+                or (task_lock and task_lock.locked())
+            )
+
+    def _mark_task_queued(self, task_id: str, operation: str) -> bool:
+        """以原子方式把空闲任务标记为排队，避免重复提交手动操作"""
+        with self._runtime_lock:
+            runtime = self._runtime.setdefault(
+                task_id,
+                {"state": "idle", "operation": None, "last_error": None},
+            )
+            if runtime.get("state") in {"queued", "running"}:
+                return False
+            runtime.update({"state": "queued", "operation": operation, "last_error": None})
+            return True
+
+    def _set_runtime(self, task_id: str, **updates: Any) -> None:
+        """线程安全地更新任务瞬时运行状态"""
+        with self._runtime_lock:
+            runtime = self._runtime.setdefault(task_id, {"state": "idle", "operation": None, "last_error": None})
+            runtime.update(updates)
+
+    def _append_run(self, task_id: str, report: dict) -> None:
+        """保存最近的刷流或检查诊断记录"""
+        history = self._get_task_data(task_id, "runs") or []
+        stored_report = {
+            **report,
+            "reason_counts": dict(report.get("reason_counts") or {}),
+        }
+        history.insert(0, stored_report)
+        self._save_task_data(task_id, "runs", history[: self.MAX_RUN_HISTORY])
+
+    def _build_status_data(self) -> Dict[str, Any]:
+        """组装工作台总览、任务摘要和可选站点下载器"""
+        site_user_data = (
+            self._latest_site_user_data_by_domain()
+            if any(task.site_ratio_control for task in self._task_configs.values())
+            else {}
+        )
+        task_rows = [
+            self._task_summary(task_id, site_user_data_by_domain=site_user_data)
+            for task_id in self._task_configs
+        ]
+        aggregate = {
+            "task_count": len(task_rows),
+            "enabled_count": sum(1 for row in task_rows if row.get("enabled")),
+            "running_count": sum(
+                1 for row in task_rows if row.get("state") in {"running", "brush", "check"}
+            ),
+            "active_count": sum(row.get("statistic", {}).get("active", 0) for row in task_rows),
+            "uploaded": sum(row.get("statistic", {}).get("uploaded", 0) for row in task_rows),
+            "downloaded": sum(row.get("statistic", {}).get("downloaded", 0) for row in task_rows),
+            "seeding_size": sum(row.get("seeding_size", 0) for row in task_rows),
+        }
+        site_options = [
+            {"title": site.get("name"), "value": site.get("id")}
+            for site in SitesHelper().get_indexers()
+            if not site.get("public")
+        ]
+        downloader_options = [
+            {"title": item.name, "value": item.name}
+            for item in DownloaderHelper().get_configs().values()
+        ]
+        return {
+            "enabled": self.get_state(),
+            "show_sidebar_nav": self._show_sidebar_nav,
+            **{field: getattr(self, f"_{field}", None) for field in GLOBAL_LIMIT_FIELDS},
+            **{field: getattr(self, f"_{field}", None) for field in GLOBAL_DYNAMIC_DELETE_FIELDS},
+            "summary": aggregate,
+            "tasks": task_rows,
+            "options": {"sites": site_options, "downloaders": downloader_options},
+        }
+
+    def _task_summary(
+        self,
+        task_id: str,
+        site_user_data_by_domain: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """组装单个任务在左侧任务列表和仪表板中的摘要"""
+        task = self._task_configs.get(task_id)
+        if not task:
+            return {}
+        statistic = self._get_statistic_info(task_id)
+        statistic = {**statistic, "downloading": self._get_task_downloading_count(task)}
+        torrents = self._get_task_data(task_id, "torrents") or {}
+        history = self._get_task_data(task_id, "runs") or []
+        runtime = dict(self._runtime.get(task_id, {}))
+        site_ratio = self._build_site_ratio_status(task, site_user_data_by_domain)
+        if not self.get_state():
+            display_state = "disabled"
+        elif not task.enabled:
+            display_state = "paused"
+        elif runtime.get("state") in {"queued", "running"}:
+            display_state = runtime.get("operation") or "running"
+        elif site_ratio["enabled"] and not site_ratio["available"]:
+            display_state = "ratio_unavailable"
+        elif site_ratio["reached"]:
+            display_state = "waiting_ratio"
+        elif not self._is_current_time_in_range(task):
+            display_state = "waiting"
+        elif runtime.get("last_error"):
+            display_state = "error"
+        else:
+            display_state = "running"
+        return {
+            "id": task.id,
+            "name": task.name,
+            "enabled": task.enabled,
+            "site_id": task.site_id,
+            "site_name": self._get_site_name(task.site_id) or "站点已删除",
+            "downloader": task.downloader,
+            "brush_interval": task.brush_interval,
+            "check_interval": task.check_interval,
+            "cron": task.cron,
+            "active_time_range": task.active_time_range,
+            "state": display_state,
+            "operation": runtime.get("operation"),
+            "last_error": runtime.get("last_error"),
+            "next_run_at": self._next_run_at(task, history),
+            "last_run": history[0] if history else None,
+            "statistic": statistic,
+            "seeding_size": self.__calculate_seeding_torrents_size(torrents),
+            "site_ratio": site_ratio,
+        }
+
+    @staticmethod
+    def _latest_site_user_data_by_domain() -> Dict[str, Any]:
+        """按标准化域名索引各站点最新一条有效用户统计。"""
+        result: Dict[str, Any] = {}
+        for row in SiteOper().get_userdata_latest() or []:
+            domain = StringUtils.get_url_domain(getattr(row, "domain", None))
+            if domain and domain not in result:
+                result[domain] = row
+        return result
+
+    def _build_site_ratio_status(
+        self,
+        task: BrushTaskConfig,
+        site_user_data_by_domain: Optional[Dict[str, Any]] = None,
+        site: Any = None,
+    ) -> Dict[str, Any]:
+        """组装任务绑定站点的当前分享率、目标值和控制状态。"""
+        status = {
+            "enabled": bool(task.site_ratio_control),
+            "target": task.site_ratio_target,
+            "current": None,
+            "available": False,
+            "unlimited": False,
+            "reached": False,
+            "updated_at": None,
+        }
+        if not task.site_ratio_control or not task.site_ratio_target:
+            return status
+        site = site or SiteOper().get(task.site_id)
+        if not site:
+            return status
+        if site_user_data_by_domain is None:
+            site_user_data_by_domain = self._latest_site_user_data_by_domain()
+        domain = StringUtils.get_url_domain(getattr(site, "domain", None))
+        user_data = site_user_data_by_domain.get(domain)
+        if not user_data:
+            return status
+        if getattr(user_data, "err_msg", None):
+            return status
+        ratio = BrushTaskConfig._parse_number(getattr(user_data, "ratio", None))
+        if ratio is None:
+            return status
+        upload = BrushTaskConfig._parse_number(getattr(user_data, "upload", None)) or 0
+        download = BrushTaskConfig._parse_number(getattr(user_data, "download", None)) or 0
+        unlimited = float(ratio) == 0 and float(upload) > 0 and float(download) <= 0
+        # 站点响应不完整时解析器会保留三个字段的零值，不能把它当成真实低分享率。
+        if float(ratio) == 0 and float(upload) <= 0 and float(download) <= 0:
+            return status
+        updated_day = getattr(user_data, "updated_day", None)
+        updated_time = getattr(user_data, "updated_time", None)
+        status.update(
+            {
+                "current": None if unlimited else float(ratio),
+                "available": True,
+                "unlimited": unlimited,
+                "reached": unlimited or float(ratio) >= float(task.site_ratio_target),
+                "updated_at": " ".join(value for value in (updated_day, updated_time) if value) or None,
+            }
+        )
+        return status
+
+    def _evaluate_site_ratio_control(
+        self,
+        task: BrushTaskConfig,
+        site: Any = None,
+    ) -> Tuple[bool, Optional[str], Dict[str, Any]]:
+        """判断站点分享率是否允许当前任务继续新增种子。"""
+        status = self._build_site_ratio_status(task, site=site)
+        if not status["enabled"]:
+            return True, None, status
+        if not status["available"]:
+            return False, "暂无站点分享率统计，等待数据更新", status
+        if status["reached"]:
+            current = "无限" if status["unlimited"] else f"{status['current']:.2f}"
+            return (
+                False,
+                f"站点分享率 {current}，已达到目标 {float(status['target']):.2f}",
+                status,
+            )
+        return True, None, status
+
+    def _build_task_detail(
+        self,
+        task_id: str,
+        state: str = "active",
+        page: int = 1,
+        page_size: int = 50,
+    ) -> Dict[str, Any]:
+        """组装任务编辑、概览、诊断与分页种子数据"""
+        task = self._task_configs[task_id]
+        torrents = self._get_task_data(task_id, "torrents") or {}
+        archived = self._get_task_data(task_id, "archived") or {}
+        rows = list(torrents.values())
+        if state == "active":
+            rows = [row for row in rows if not row.get("deleted")]
+        elif state == "deleted":
+            rows = [row for row in rows if row.get("deleted")] + list(archived.values())
+        else:
+            rows.extend(archived.values())
+        rows.sort(key=lambda item: item.get("time") or 0, reverse=True)
+        total = len(rows)
+        start = (page - 1) * page_size
+        selected_rows = rows[start : start + page_size]
+        return {
+            "task": task.to_dict(),
+            "summary": self._task_summary(task_id),
+            "runs": (self._get_task_data(task_id, "runs") or [])[:20],
+            "torrents": {
+                "items": selected_rows,
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+                "state": state,
+            },
+        }
+
+    @staticmethod
+    def _next_run_at(task: BrushTaskConfig, history: List[dict]) -> Optional[str]:
+        """按 CRON 或固定间隔估算任务下一次刷新时间"""
+        now = datetime.now().astimezone()
+        try:
+            if task.cron:
+                next_time = CronTrigger.from_crontab(task.cron, timezone=settings.TZ).get_next_fire_time(None, now)
+            else:
+                last_brush = next((item for item in history if item.get("kind") == "brush"), None)
+                if last_brush and last_brush.get("started_at"):
+                    base = datetime.fromisoformat(last_brush["started_at"])
+                    next_time = max(base + timedelta(minutes=task.brush_interval), now)
+                else:
+                    next_time = now + timedelta(minutes=task.brush_interval)
+            return next_time.isoformat(timespec="minutes") if next_time else None
+        except (TypeError, ValueError):
+            return None
+
+    def brush(self, task_id: Optional[str] = None) -> None:
+        """执行单个任务的站点刷新、选种和下载流程"""
+        task = self._get_task_config(task_id)
+        if not task or not self.get_state() or not task.enabled:
+            return
+        task_lock = self._task_locks.setdefault(task.id, threading.Lock())
+        if not task_lock.acquire(blocking=False):
+            logger.info(f"刷流任务 [{task.name}] 已有操作执行中，本轮跳过")
+            return
+        report = self._new_run_report("brush")
+        self._set_runtime(task.id, state="running", operation="brush", last_error=None)
+        try:
+            with self._brush_lock, self._task_scope(task.id):
+                self._run_brush(task, report)
+            report["success"] = report.get("result") not in {"downloader_unavailable", "site_missing"}
+        except Exception as err:
+            report.update({"success": False, "error": str(err)})
+            self._set_runtime(task.id, last_error=str(err))
+            logger.error(f"刷流任务 [{task.name}] 执行失败：{str(err)}")
+        finally:
+            report["finished_at"] = self._now_iso()
+            self._append_run(task.id, report)
+            self._set_runtime(task.id, state="idle", operation=None)
+            task_lock.release()
+            if report.get("added_count"):
+                self._refresh_scheduler()
+
+    def _run_brush(self, task: BrushTaskConfig, report: dict) -> None:
+        """在已绑定任务上下文中执行刷流核心流程"""
+        if not self._validate_task_reference(task) or not self.downloader:
+            report["result"] = "downloader_unavailable"
+            return
+        if not self._is_current_time_in_range(task):
+            report["result"] = "outside_active_time"
+            report["reason_counts"]["不在开启时间段"] = 1
+            return
+        site = SiteOper().get(task.site_id)
+        if not site:
+            report["result"] = "site_missing"
+            return
+        ratio_passed, ratio_reason, ratio_status = self._evaluate_site_ratio_control(task, site=site)
+        if ratio_status["enabled"]:
+            report["site_ratio"] = ratio_status
+        if not ratio_passed:
+            report["result"] = "site_ratio_blocked"
+            report["reason_counts"][ratio_reason] = 1
+            return
+        torrent_tasks: Dict[str, dict] = self._current_task_data("torrents", {})
+        seeding_size = self.__calculate_seeding_torrents_size(torrent_tasks)
+        global_seeding_size = self._calculate_global_seeding_size(task.id, torrent_tasks)
+        passed, reason = self.__evaluate_size_condition_for_brush(
+            seeding_size,
+            global_torrents_size=global_seeding_size,
+        )
+        if not passed:
+            report["result"] = "precondition_blocked"
+            report["reason_counts"][reason] = 1
+            return
+        passed, reason = self.__evaluate_pre_conditions_for_brush()
+        if not passed:
+            report["result"] = "precondition_blocked"
+            report["reason_counts"][reason] = 1
+            return
+        all_torrent_tasks = self._load_all_torrent_tasks()
+        subscribe_titles = self.__get_subscribe_titles()
+        random_rejected: List[Any] = []
+        self.__brush_site_torrents(
+            site=site,
+            torrent_tasks=torrent_tasks,
+            all_torrent_tasks=all_torrent_tasks,
+            subscribe_titles=subscribe_titles,
+            report=report,
+            global_seeding_size=global_seeding_size,
+            random_rejected=random_rejected,
+        )
+        self.__random_fallback(task, site, torrent_tasks, all_torrent_tasks, report, random_rejected)
+        self._save_current_task_data("torrents", torrent_tasks)
+        self._recalculate_statistics(task.id)
+
+    def _load_all_torrent_tasks(self) -> Dict[str, dict]:
+        """聚合所有任务的当前记录以保持跨站点重复种子保护"""
+        rows: Dict[str, dict] = {}
+        for task_id in self._task_configs:
+            task_rows = self._get_task_data(task_id, "torrents") or {}
+            rows.update(task_rows)
+        return rows
+
+    def _calculate_global_seeding_size(
+        self,
+        current_task_id: Optional[str] = None,
+        current_torrent_tasks: Optional[Dict[str, dict]] = None,
+    ) -> float:
+        """汇总所有任务未删除种子的体积，并允许使用当前任务的内存快照。"""
+        total_size = 0.0
+        for task_id in self._task_configs:
+            if task_id == current_task_id and current_torrent_tasks is not None:
+                task_rows = current_torrent_tasks
+            else:
+                task_rows = self._get_task_data(task_id, "torrents") or {}
+            total_size += self.__calculate_seeding_torrents_size(task_rows)
+        return total_size
+
+    def __brush_site_torrents(
+        self,
+        site: Any,
+        torrent_tasks: Dict[str, dict],
+        all_torrent_tasks: Dict[str, dict],
+        subscribe_titles: Set[str],
+        report: dict,
+        global_seeding_size: float,
+        random_rejected: List[Any],
+    ) -> None:
+        """获取当前任务站点候选并逐项执行保留的选种规则"""
+        task = self._get_task_config()
+        logger.info(f"刷流任务 [{task.name}] 开始获取站点 {site.name} 的新种子")
+        torrents = TorrentsChain().rss(domain=site.domain) if task.rss_support else TorrentsChain().browse(domain=site.domain)
+        if not torrents:
+            report["result"] = "no_candidates"
+            return
+        report["source_count"] = len(torrents)
+        if task.except_subscribe:
+            before_count = len(torrents)
+            torrents = self.__filter_torrents_contains_subscribe(torrents, subscribe_titles)
+            report["subscription_excluded"] = before_count - len(torrents)
+            if report["subscription_excluded"]:
+                report["reason_counts"]["命中订阅内容"] = report["subscription_excluded"]
+        report["candidate_count"] = len(torrents)
+        torrents.sort(key=lambda item: item.pubdate or "", reverse=True)
+        seeding_size = self.__calculate_seeding_torrents_size(torrent_tasks)
+        for torrent in torrents:
+            passed, reason = self.__evaluate_pre_conditions_for_brush(include_network_conditions=False)
+            if not passed:
+                report["reason_counts"][reason] += 1
+                report["result"] = "precondition_blocked"
+                break
+            passed, reason = self.__evaluate_size_condition_for_brush(
+                seeding_size,
+                torrent.size,
+                global_torrents_size=global_seeding_size,
+            )
+            if not passed:
+                report["reason_counts"][reason] += 1
+                continue
+            passed, reason = self.__evaluate_conditions_for_brush(torrent, all_torrent_tasks)
+            if not passed:
+                report["reason_counts"][reason] += 1
+                continue
+            pre_ok, preason = self._prefilter_candidate(torrent)
+            if not pre_ok:
+                report["reason_counts"][f"直传预筛：{preason}"] += 1
+                if self._random_cfg.get("enabled", True):
+                    random_rejected.append(torrent)
+                continue
+            hash_string = self.__download(torrent)
+            if not hash_string:
+                report["reason_counts"]["下载器添加失败"] += 1
+                continue
+            self._record_download_added(torrent, site, task, hash_string, torrent_tasks, all_torrent_tasks, report)
+            seeding_size += torrent.size
+            global_seeding_size += torrent.size
+        report["filtered_count"] = max(report["candidate_count"] - report["added_count"], 0)
+        report["result"] = "completed"
+
+    def _prefilter_candidate(self, torrent: TorrentInfo) -> Tuple[bool, str]:
+        """下载前预筛：调用上传引擎的粗筛规则。"""
+        engine = getattr(self, "_upload_engine", None)
+        if not engine or not self._prefilter_cfg.get("enabled", True):
+            return True, ""
+        try:
+            return engine.prefilter_torrent(
+                torrent.title or "",
+                torrent.description or "",
+                int(torrent.size or 0),
+            )
+        except Exception as err:
+            logger.warning(f"直传预筛异常，按放行处理：{err}")
+            return True, ""
+
+    def _record_download_added(self, torrent: TorrentInfo, site: Any, task: BrushTaskConfig,
+                               hash_string: str, torrent_tasks: Dict[str, dict],
+                               all_torrent_tasks: Dict[str, dict], report: dict,
+                               extra: Optional[dict] = None) -> dict:
+        """记录一条已成功加种的刷流任务，并保持原有事件/日志/通知行为。"""
+        torrent_task = self._torrent_to_task_record(torrent, site, task)
+        if extra:
+            torrent_task.update(extra)
+        torrent_tasks[hash_string] = torrent_task
+        all_torrent_tasks[hash_string] = torrent_task
+        report["added_count"] += 1
+        report["added_titles"].append(torrent.title)
+        self.eventmanager.send_event(
+            etype=EventType.PluginTriggered,
+            data={
+                "plugin_id": self.__class__.__name__,
+                "event_name": "brushflow_download_added",
+                "hash": hash_string,
+                "data": torrent_task,
+                "downloader": self.service_info.name,
+            },
+        )
+        logger.info(f"刷流任务 [{task.name}] 新增种子：{torrent.title}|{torrent.description}")
+        self.__send_add_message(torrent)
+        return torrent_task
+
+    def __random_fallback(self, task: BrushTaskConfig, site: Any,
+                          torrent_tasks: Dict[str, dict], all_torrent_tasks: Dict[str, dict],
+                          report: dict, random_rejected: List[Any]) -> None:
+        """一轮无符合项且下载器空闲时，从本轮预筛拒绝池随机补 1 个；池不跨轮。"""
+        if report.get("added_count") or not random_rejected:
+            return
+        if not self._random_cfg.get("enabled", True):
+            return
+        # A + 百分比预留槽：全局并发仍为 N，预留 ceil(N*percent%) 给预筛通过的合适影片；
+        # 随机兜底只能使用其余槽位。
+        try:
+            reserve_percent = float(self._random_cfg.get("reserve_percent", 60) or 0)
+        except Exception:
+            reserve_percent = 60.0
+        global_maxdl = getattr(self, "_global_maxdlcount", None)
+        if global_maxdl:
+            import math
+            maxdl = int(global_maxdl)
+            reserve_slots = min(maxdl, max(0, math.ceil(maxdl * reserve_percent / 100.0)))
+            random_cap = max(0, maxdl - reserve_slots)
+            active_downloading = self.__get_global_downloading_count()
+            if active_downloading >= random_cap:
+                report["reason_counts"][f"随机兜底保留 {reserve_slots}/{maxdl} 个合适影片槽位（{reserve_percent:g}%）"] += 1
+                return
+        passed, reason = self.__evaluate_pre_conditions_for_brush(include_network_conditions=True)
+        if not passed:
+            report["reason_counts"][f"随机兜底跳过：{reason}"] += 1
+            return
+        pool = [item for item in random_rejected if getattr(item, "enclosure", None)]
+        if not pool:
+            return
+        random.shuffle(pool)
+        limit = max(1, int(self._random_cfg.get("per_round") or 1))
+        for torrent in pool[:limit]:
+            hash_string = self.__download(torrent)
+            if not hash_string:
+                report["reason_counts"]["随机兜底下载失败"] += 1
+                continue
+            self._record_download_added(
+                torrent, site, task, hash_string, torrent_tasks, all_torrent_tasks, report,
+                extra={"random_fallback": True},
+            )
+            logger.info(f"刷流任务 [{task.name}] 随机兜底下载：{torrent.title}")
+            break
+
+    @staticmethod
+    def _torrent_to_task_record(torrent: TorrentInfo, site: Any, task: BrushTaskConfig) -> dict:
+        """把站点候选种子转换为可持久化的任务记录"""
+        return {
+            "task_id": task.id,
+            "task_name": task.name,
+            "site": site.id,
+            "site_name": site.name,
+            "title": torrent.title,
+            "size": torrent.size,
+            "pubdate": torrent.pubdate,
+            "description": torrent.description,
+            "page_url": torrent.page_url,
+            "date_elapsed": torrent.date_elapsed,
+            "freedate": torrent.freedate,
+            "uploadvolumefactor": torrent.uploadvolumefactor,
+            "downloadvolumefactor": torrent.downloadvolumefactor,
+            "hit_and_run": torrent.hit_and_run or task.site_hr_active,
+            "volume_factor": torrent.volume_factor,
+            "freedate_diff": torrent.freedate_diff,
+            "ratio": 0,
+            "downloaded": 0,
+            "uploaded": 0,
+            "seeding_time": 0,
+            "deleted": False,
+            "time": time.time(),
+        }
+
+    @staticmethod
+    def _new_run_report(kind: str) -> dict:
+        """创建一条结构稳定的运行诊断记录"""
+        return {
+            "id": uuid.uuid4().hex,
+            "kind": kind,
+            "started_at": Brush2Pan._now_iso(),
+            "finished_at": None,
+            "success": None,
+            "result": None,
+            "error": None,
+            "source_count": 0,
+            "subscription_excluded": 0,
+            "candidate_count": 0,
+            "filtered_count": 0,
+            "added_count": 0,
+            "deleted_count": 0,
+            "active_count": 0,
+            "reason_counts": Counter(),
+            "added_titles": [],
+        }
+
+    @staticmethod
+    def _now_iso() -> str:
+        """返回带本地时区且精确到秒的时间文本"""
+        return datetime.now().astimezone().isoformat(timespec="seconds")
+
+    def __evaluate_size_condition_for_brush(
+        self,
+        torrents_size: float,
+        add_torrent_size: float = 0.0,
+        global_torrents_size: Optional[float] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """校验当前任务及所有任务新增种子后是否超过保种体积。"""
+        task = self._get_task_config()
+        if not task:
+            return False, "任务配置不存在"
+        estimated_size = torrents_size + (add_torrent_size or 0)
+        if task.disksize:
+            limit_size = float(task.disksize) * 1024 ** 3
+            if estimated_size > limit_size:
+                reason = (
+                    f"预计做种体积 {self.__bytes_to_gb(estimated_size):.1f} GB，"
+                    f"超过任务保种上限 {task.disksize} GB"
+                )
+                return False, reason
+        global_disksize = getattr(self, "_global_disksize", None)
+        if global_disksize:
+            if global_torrents_size is None:
+                global_torrents_size = self._calculate_global_seeding_size()
+            estimated_global_size = global_torrents_size + (add_torrent_size or 0)
+            if estimated_global_size > float(global_disksize) * 1024 ** 3:
+                reason = (
+                    f"预计全局做种体积 {self.__bytes_to_gb(estimated_global_size):.1f} GB，"
+                    f"超过全局保种上限 {global_disksize} GB"
+                )
+                return False, reason
+        return True, None
+
+    def __evaluate_pre_conditions_for_brush(
+        self,
+        include_network_conditions: bool = True,
+    ) -> Tuple[bool, Optional[str]]:
+        """校验单任务与全局下载并发及上传下载带宽。"""
+        task = self._get_task_config()
+        if not task:
+            return False, "任务配置不存在"
+        global_maxdlcount = getattr(self, "_global_maxdlcount", None)
+        if global_maxdlcount and self.__get_global_downloading_count() >= int(global_maxdlcount):
+            return False, f"全局同时下载任务数达到上限 {global_maxdlcount}"
+        if task.maxdlcount and self.__get_downloading_count() >= int(task.maxdlcount):
+            return False, f"同时下载任务数达到上限 {task.maxdlcount}"
+        if not include_network_conditions:
+            return True, None
+        avg_upload_speed, avg_download_speed = self.__get_average_bandwidth()
+        if avg_upload_speed is None or avg_download_speed is None:
+            return True, None
+        global_maxupspeed = getattr(self, "_global_maxupspeed", None)
+        global_maxdlspeed = getattr(self, "_global_maxdlspeed", None)
+        if global_maxupspeed and avg_upload_speed >= float(global_maxupspeed) * 1024:
+            return False, f"全局总上传带宽达到上限 {global_maxupspeed} KB/s"
+        if global_maxdlspeed and avg_download_speed >= float(global_maxdlspeed) * 1024:
+            return False, f"全局总下载带宽达到上限 {global_maxdlspeed} KB/s"
+        if task.maxupspeed and avg_upload_speed >= float(task.maxupspeed) * 1024:
+            return False, f"总上传带宽达到上限 {task.maxupspeed} KB/s"
+        if task.maxdlspeed and avg_download_speed >= float(task.maxdlspeed) * 1024:
+            return False, f"总下载带宽达到上限 {task.maxdlspeed} KB/s"
+        return True, None
+
+    def __evaluate_conditions_for_brush(
+        self,
+        torrent: TorrentInfo,
+        torrent_tasks: Dict[str, dict],
+    ) -> Tuple[bool, Optional[str]]:
+        """按原有促销、H&R、规则、体积、人数和发布时间筛选候选"""
+        task = self._get_task_config()
+        if not task:
+            return False, "任务配置不存在"
+        task_key = f"{torrent.site_name}{torrent.title}"
+        if any(task_key == f"{item.get('site_name')}{item.get('title')}" for item in torrent_tasks.values()):
+            return False, "重复种子"
+        if torrent.page_url:
+            page_key = f"{torrent.site_name}{torrent.page_url}"
+            if any(page_key == f"{item.get('site_name')}{item.get('page_url')}" for item in torrent_tasks.values()):
+                return False, "重复种子"
+        if torrent.title and any(
+            torrent.site_name != item.get("site_name")
+            and torrent.title == item.get("title")
+            and not item.get("deleted")
+            and not self._torrent_complete(item)
+            for item in torrent_tasks.values()
+        ):
+            return False, "其他站点存在尚未下载完成的相同种子"
+        if task.freeleech and torrent.downloadvolumefactor != 0:
+            return False, "非免费种子"
+        if task.freeleech == "2xfree" and torrent.uploadvolumefactor != 2:
+            return False, "非双倍上传种子"
+        if task.hr == "yes" and torrent.hit_and_run:
+            return False, "存在 H&R"
+        if task.include:
+            include_match = bool(
+                (torrent.title and re.search(task.include, torrent.title, re.I))
+                or (torrent.description and re.search(task.include, torrent.description, re.I))
+            )
+            if not include_match:
+                return False, "不符合包含规则"
+        if task.exclude:
+            exclude_match = bool(
+                (torrent.title and re.search(task.exclude, torrent.title, re.I))
+                or (torrent.description and re.search(task.exclude, torrent.description, re.I))
+            )
+            if exclude_match:
+                return False, "符合排除规则"
+        if task.size:
+            size_range = [float(value) * 1024 ** 3 for value in task.size.split("-")]
+            if len(size_range) == 1 and torrent.size < size_range[0]:
+                return False, "种子大小低于下限"
+            if len(size_range) > 1 and not size_range[0] <= torrent.size <= size_range[1]:
+                return False, "种子大小不在范围内"
+        if task.seeder:
+            seeder_range = [float(value) for value in task.seeder.split("-")]
+            seeders = torrent.seeders or 0
+            if len(seeder_range) == 1 and seeders > seeder_range[0]:
+                return False, "做种人数超过上限"
+            if len(seeder_range) > 1 and not seeder_range[0] <= seeders <= seeder_range[1]:
+                return False, "做种人数不在范围内"
+        if task.pubtime:
+            pubdate_minutes = self.__get_pubminutes(torrent.pubdate) - task.timezone_offset * 60
+            pubtime_range = [float(value) for value in task.pubtime.split("-")]
+            if len(pubtime_range) == 1 and pubdate_minutes > pubtime_range[0]:
+                return False, "发布时间超过上限"
+            if len(pubtime_range) > 1 and not pubtime_range[0] <= pubdate_minutes <= pubtime_range[1]:
+                return False, "发布时间不在范围内"
+        return True, None
+
+    def check(self, task_id: Optional[str] = None, wait_for_lock: bool = False) -> None:
+        """执行状态同步、删种和归档，到期检查可等待同任务的当前操作"""
+        task = self._get_task_config(task_id)
+        if not task or not self.get_state() or not task.enabled:
+            return
+        task_lock = self._task_locks.setdefault(task.id, threading.Lock())
+        if not task_lock.acquire(blocking=wait_for_lock):
+            logger.info(f"刷流任务 [{task.name}] 已有操作执行中，本轮检查跳过")
+            return
+        report = self._new_run_report("check")
+        self._set_runtime(task.id, state="running", operation="check", last_error=None)
+        try:
+            with self._task_scope(task.id):
+                self._run_check(task, report)
+            report["success"] = report.get("result") not in {"downloader_unavailable", "downloader_error"}
+        except Exception as err:
+            report.update({"success": False, "error": str(err)})
+            self._set_runtime(task.id, last_error=str(err))
+            logger.error(f"刷流任务 [{task.name}] 检查失败：{str(err)}")
+        finally:
+            task_lock.release()
+        if self._global_dynamic_delete_enabled():
+            try:
+                global_deleted_count = self._run_global_dynamic_delete()
+                report["global_deleted_count"] = global_deleted_count
+                report["deleted_count"] = report.get("deleted_count", 0) + global_deleted_count
+            except Exception as err:
+                report.update({"success": False, "error": str(err)})
+                self._set_runtime(task.id, last_error=str(err))
+                logger.error(f"全局动态删种失败：{str(err)}")
+        report["finished_at"] = self._now_iso()
+        self._append_run(task.id, report)
+        self._set_runtime(task.id, state="idle", operation=None)
+
+    def _run_check(self, task: BrushTaskConfig, report: dict) -> None:
+        """在已绑定任务上下文中执行刷流种子检查"""
+        if not self._validate_task_reference(task) or not self.downloader:
+            report["result"] = "downloader_unavailable"
+            return
+        torrent_tasks: Dict[str, dict] = self._current_task_data("torrents", {})
+        unmanaged_tasks: Dict[str, dict] = self._current_task_data("unmanaged", {})
+        downloader = self.downloader
+        seeding_torrents, error = downloader.get_torrents()
+        if error:
+            report["result"] = "downloader_error"
+            raise RuntimeError("连接下载器出错")
+        seeding_torrents_dict = {self.__get_hash(torrent): torrent for torrent in seeding_torrents}
+        self.__update_seeding_tasks_based_on_tags(torrent_tasks, unmanaged_tasks, seeding_torrents_dict)
+        check_hashes = list(torrent_tasks.keys())
+        if not check_hashes:
+            self._cleanup_unused_task_tag(task, torrents=seeding_torrents)
+            report.update({"result": "no_managed_torrents", "active_count": 0})
+            self._recalculate_statistics(task.id)
+            return
+        check_torrents = [seeding_torrents_dict[item] for item in check_hashes if item in seeding_torrents_dict]
+        self.__update_torrent_tasks_state(check_torrents, torrent_tasks)
+        self.__update_undeleted_torrents_missing_in_downloader(torrent_tasks, check_hashes, seeding_torrents)
+        filtered_torrents = self.__filter_torrents_by_tag(check_torrents, task.delete_except_tags)
+        if self._global_dynamic_delete_enabled():
+            need_delete_hashes = []
+        elif task.proxy_delete and task.delete_size_range:
+            need_delete_hashes = self.__delete_torrent_for_proxy(filtered_torrents, torrent_tasks)
+        else:
+            need_delete_hashes = self.__delete_torrent_for_evaluate_conditions(filtered_torrents, torrent_tasks)
+        need_delete_hashes = list(dict.fromkeys(need_delete_hashes or []))
+        engine = getattr(self, "_upload_engine", None)
+        if engine and need_delete_hashes:
+            protected = engine.protected_hashes()
+            if protected:
+                skipped = [item for item in need_delete_hashes if item in protected]
+                if skipped:
+                    logger.info(f"直传上传/重试中，暂缓删除 {len(skipped)} 个种子")
+                need_delete_hashes = [item for item in need_delete_hashes if item not in protected]
+        deleted_from_downloader = False
+        if need_delete_hashes:
+            if DownloaderHelper().is_downloader("qbittorrent", service=self.service_info):
+                self.__qb_torrents_reannounce(need_delete_hashes)
+            if downloader.delete_torrents(ids=need_delete_hashes, delete_file=True):
+                deleted_from_downloader = True
+                for torrent_hash in need_delete_hashes:
+                    if torrent_hash in torrent_tasks:
+                        torrent_tasks[torrent_hash]["deleted"] = True
+                        torrent_tasks[torrent_hash]["deleted_time"] = time.time()
+        self.__auto_archive_tasks(torrent_tasks)
+        self._cleanup_unused_task_tag(
+            task,
+            torrents=None if deleted_from_downloader else seeding_torrents,
+        )
+        self._save_current_task_data("torrents", torrent_tasks)
+        self._recalculate_statistics(task.id)
+        report.update(
+            {
+                "result": "completed",
+                "deleted_count": len(need_delete_hashes),
+                "active_count": sum(1 for item in torrent_tasks.values() if not item.get("deleted")),
+            }
+        )
+
+    def __update_torrent_tasks_state(self, torrents: List[Any], torrent_tasks: Dict[str, dict]) -> None:
+        """更新当前任务种子的上下传、分享率和做种时间"""
+        for torrent in torrents:
+            torrent_hash = self.__get_hash(torrent)
+            torrent_task = torrent_tasks.get(torrent_hash)
+            if not torrent_task:
+                continue
+            torrent_info = self.__get_torrent_info(torrent)
+            torrent_task.update(
+                {
+                    "downloaded": torrent_info.get("downloaded"),
+                    "progress": torrent_info.get("progress"),
+                    "uploaded": torrent_info.get("uploaded"),
+                    "ratio": torrent_info.get("ratio"),
+                    "seeding_time": torrent_info.get("seeding_time"),
+                }
+            )
+
+    def __update_seeding_tasks_based_on_tags(
+        self,
+        torrent_tasks: Dict[str, dict],
+        unmanaged_tasks: Dict[str, dict],
+        seeding_torrents_dict: Dict[str, Any],
+    ) -> None:
+        """按任务唯一标签同步 qBittorrent 中的纳管和移除状态"""
+        task = self._get_task_config()
+        if not task or not DownloaderHelper().is_downloader("qbittorrent", service=self.service_info):
+            return
+        added_tasks: List[dict] = []
+        removed_tasks: List[dict] = []
+        reset_tasks: List[dict] = []
+        for torrent_hash, torrent in seeding_torrents_dict.items():
+            tags = self.__get_label(torrent)
+            has_unique_tag = task.brush_tag in tags
+            has_global_tag = self.GLOBAL_BRUSH_TAG in tags
+            existing = torrent_hash in torrent_tasks
+            adopt_legacy = (
+                has_global_tag
+                and not existing
+                and self._is_primary_task_for_torrent(task, torrent)
+            )
+            managed = has_unique_tag or (has_global_tag and existing) or adopt_legacy
+            if managed:
+                if not existing:
+                    torrent_task = unmanaged_tasks.pop(torrent_hash, None) or self.__convert_torrent_info_to_task(torrent)
+                    torrent_task.update({"task_id": task.id, "task_name": task.name})
+                    torrent_tasks[torrent_hash] = torrent_task
+                    added_tasks.append(torrent_task)
+                elif torrent_tasks[torrent_hash].get("deleted"):
+                    torrent_tasks[torrent_hash]["deleted"] = False
+                    torrent_tasks[torrent_hash].pop("deleted_time", None)
+                    reset_tasks.append(torrent_tasks[torrent_hash])
+            elif existing:
+                unmanaged_tasks[torrent_hash] = torrent_tasks.pop(torrent_hash)
+                removed_tasks.append(unmanaged_tasks[torrent_hash])
+        self._save_current_task_data("torrents", torrent_tasks)
+        self._save_current_task_data("unmanaged", unmanaged_tasks)
+        if added_tasks:
+            self.__log_and_send_torrent_task_update_message(
+                "【刷流任务种子加入】", "纳入刷流管理", "刷流任务标签匹配", added_tasks
+            )
+        if removed_tasks:
+            self.__log_and_send_torrent_task_update_message(
+                "【刷流任务种子移除】", "移除刷流管理", "刷流任务标签移除", removed_tasks
+            )
+        if reset_tasks:
+            self.__log_and_send_torrent_task_update_message(
+                "【刷流任务状态更新】", "恢复为正常", "下载器中仍存在对应种子", reset_tasks
+            )
+
+    def _is_primary_task_for_torrent(self, task: BrushTaskConfig, torrent: Any) -> bool:
+        """仅让同站点第一项任务接管没有唯一标签的旧版刷流种子"""
+        site_id, _ = self.__get_site_by_torrent(torrent)
+        if site_id != task.site_id:
+            return False
+        site_tasks = [item for item in self._task_configs.values() if item.site_id == site_id]
+        return bool(site_tasks and site_tasks[0].id == task.id)
+
+    def __evaluate_conditions_for_delete(
+        self,
+        torrent_info: dict,
+        torrent_task: dict,
+    ) -> Tuple[bool, str]:
+        """评估普通与 H&R 种子的原有删除条件"""
+        task = self._get_task_config()
+        if not task:
+            return False, "任务配置不存在"
+        hit_and_run = bool(torrent_task.get("hit_and_run"))
+        if hit_and_run and (task.hr_seed_time or task.seed_ratio):
+            if task.hr_seed_time and torrent_info.get("seeding_time", 0) >= float(task.hr_seed_time) * 3600:
+                return True, f"H&R 做种时间达到 {task.hr_seed_time} 小时"
+            if (
+                task.seed_ratio
+                and self._torrent_complete(torrent_info)
+                and torrent_info.get("ratio", 0) >= float(task.seed_ratio)
+            ):
+                return True, f"H&R 分享率达到 {task.seed_ratio}"
+            return False, "H&R 种子尚未满足删除条件"
+        promotion_expired, promotion_reason = self.__promotion_expired(torrent_info, torrent_task)
+        if promotion_expired:
+            return True, promotion_reason
+        if task.seed_time and torrent_info.get("seeding_time", 0) >= float(task.seed_time) * 3600:
+            return True, f"做种时间达到 {task.seed_time} 小时"
+        if (
+            task.seed_ratio
+            and self._torrent_complete(torrent_info)
+            and torrent_info.get("ratio", 0) >= float(task.seed_ratio)
+        ):
+            return True, f"分享率达到 {task.seed_ratio}"
+        if task.seed_size and torrent_info.get("uploaded", 0) >= float(task.seed_size) * 1024 ** 3:
+            return True, f"上传量达到 {task.seed_size} GB"
+        if (
+            task.download_time
+            and not self._torrent_complete(torrent_info)
+            and torrent_info.get("dltime", 0) >= float(task.download_time) * 3600
+        ):
+            return True, f"下载耗时达到 {task.download_time} 小时"
+        if (
+            task.seed_avgspeed
+            and torrent_info.get("avg_upspeed", 0) <= float(task.seed_avgspeed) * 1024
+            and torrent_info.get("seeding_time", 0) >= 30 * 60
+        ):
+            return True, f"平均上传速度低于 {task.seed_avgspeed} KB/s"
+        if task.seed_inactivetime and torrent_info.get("iatime", 0) >= float(task.seed_inactivetime) * 60:
+            return True, f"未活动时间达到 {task.seed_inactivetime} 分钟"
+        return False, "尚未满足删除条件"
+
+    def __promotion_expired(self, torrent_info: dict, torrent_task: dict) -> Tuple[bool, str]:
+        """判断免费促销是否结束且种子仍未完成下载"""
+        task = self._get_task_config()
+        if (
+            not task
+            or not task.del_no_free
+            or self._torrent_complete(torrent_info)
+        ):
+            return False, ""
+        expiry = self._promotion_expiry_at(torrent_task.get("freedate"), task.timezone_offset)
+        if not expiry:
+            return False, ""
+        expired = datetime.now(expiry.tzinfo) >= expiry
+        return expired, "促销已过期" if expired else ""
+
+    def __delete_torrent_for_evaluate_conditions(
+        self,
+        torrents: List[Any],
+        torrent_tasks: Dict[str, dict],
+        dynamic: bool = False,
+    ) -> List[str]:
+        """找出满足用户删除条件的种子并发送对应通知"""
+        delete_hashes: List[str] = []
+        for torrent in torrents:
+            torrent_hash = self.__get_hash(torrent)
+            torrent_task = torrent_tasks.get(torrent_hash)
+            if not torrent_task:
+                continue
+            torrent_info = self.__get_torrent_info(torrent)
+            should_delete, reason = self.__evaluate_conditions_for_delete(torrent_info, torrent_task)
+            if not should_delete:
+                continue
+            delete_hashes.append(torrent_hash)
+            if dynamic:
+                reason = f"触发动态删除阈值，{reason}"
+            self.__send_delete_message(torrent_task, reason)
+            logger.info(f"刷流任务删除种子：{torrent_task.get('title')}，原因：{reason}")
+        return delete_hashes
+
+    def __delete_torrent_for_evaluate_proxy_pre_conditions(
+        self,
+        torrents: List[Any],
+        torrent_tasks: Dict[str, dict],
+    ) -> List[str]:
+        """动态删种前优先清理促销过期或下载超时的非 H&R 种子"""
+        task = self._get_task_config()
+        delete_hashes: List[str] = []
+        for torrent in torrents:
+            torrent_hash = self.__get_hash(torrent)
+            torrent_task = torrent_tasks.get(torrent_hash)
+            if not task or not torrent_task or torrent_task.get("hit_and_run"):
+                continue
+            torrent_info = self.__get_torrent_info(torrent)
+            expired, reason = self.__promotion_expired(torrent_info, torrent_task)
+            timed_out = bool(
+                task.download_time
+                and not self._torrent_complete(torrent_info)
+                and torrent_info.get("dltime", 0) >= float(task.download_time) * 3600
+            )
+            if not expired and not timed_out:
+                continue
+            if timed_out and not reason:
+                reason = f"下载耗时达到 {task.download_time} 小时"
+            delete_hashes.append(torrent_hash)
+            self.__send_delete_message(torrent_task, reason)
+        return delete_hashes
+
+    @staticmethod
+    def _select_global_dynamic_deletions(
+        candidates: List[dict],
+        total_size: float,
+        min_size: float,
+        max_size: float,
+    ) -> Tuple[List[dict], float, bool]:
+        """按 V4 优先级从跨任务候选中生成全局动态删种计划"""
+        selected: List[dict] = []
+        selected_keys: Set[Tuple[str, str]] = set()
+        remaining_size = total_size
+
+        def select(
+            candidate: dict,
+            reason: str,
+            reason_field: Optional[str] = None,
+            dynamic_reason: bool = False,
+        ) -> None:
+            """把未选候选加入计划并扣减预计做种体积"""
+            nonlocal remaining_size
+            candidate_key = (
+                candidate["downloader_name"],
+                candidate["torrent_hash"],
+            )
+            if candidate_key in selected_keys:
+                return
+            selected_keys.add(candidate_key)
+            task_delete_reasons: Dict[str, str] = {}
+            for task, _ in candidate.get(
+                "associated_records",
+                [(candidate["task"], candidate.get("torrent_task"))],
+            ):
+                task_reason = (
+                    candidate.get("task_condition_reasons", {}).get(task.id, {}).get(reason_field)
+                    if reason_field
+                    else None
+                ) or reason
+                if dynamic_reason:
+                    task_reason = f"触发全局动态删除阈值，{task_reason}"
+                task_delete_reasons[task.id] = task_reason
+            selected.append(
+                {
+                    **candidate,
+                    "delete_reason": reason,
+                    "task_delete_reasons": task_delete_reasons,
+                }
+            )
+            remaining_size = max(remaining_size - float(candidate.get("size") or 0), 0)
+
+        for candidate in candidates:
+            if candidate.get("pre_delete_reason"):
+                select(
+                    candidate,
+                    candidate["pre_delete_reason"],
+                    reason_field="pre_delete_reason",
+                )
+
+        threshold_triggered = remaining_size >= max_size
+        if not threshold_triggered:
+            return selected, remaining_size, False
+
+        for candidate in candidates:
+            if remaining_size <= min_size:
+                break
+            if not candidate.get("proxy_delete") and candidate.get("conditional_reason"):
+                select(
+                    candidate,
+                    candidate["conditional_reason"],
+                    reason_field="conditional_reason",
+                )
+
+        if remaining_size > min_size:
+            for candidate in candidates:
+                if remaining_size <= min_size:
+                    break
+                if candidate.get("proxy_delete") and candidate.get("conditional_reason"):
+                    select(
+                        candidate,
+                        f"触发全局动态删除阈值，{candidate['conditional_reason']}",
+                        reason_field="conditional_reason",
+                        dynamic_reason=True,
+                    )
+
+        fallback_candidates = sorted(
+            (
+                candidate
+                for candidate in candidates
+                if candidate.get("proxy_delete")
+                and candidate.get("completed")
+                and not candidate.get("hit_and_run")
+            ),
+            key=lambda item: item.get("seeding_time", 0),
+            reverse=True,
+        )
+        for candidate in fallback_candidates:
+            if remaining_size <= min_size:
+                break
+            select(candidate, "触发全局动态删除阈值，系统按做种时间清理")
+
+        return selected, remaining_size, True
+
+    def _collect_global_dynamic_delete_candidates(
+        self,
+    ) -> Tuple[List[dict], float, Dict[str, Dict[str, dict]], Dict[str, ServiceInfo]]:
+        """汇总启用任务的最新下载器状态、做种体积和全局删种候选"""
+        candidate_rows: Dict[Tuple[str, str], List[dict]] = {}
+        total_size = 0.0
+        task_records: Dict[str, Dict[str, dict]] = {}
+        services: Dict[str, ServiceInfo] = {}
+        downloader_cache: Dict[str, Tuple[ServiceInfo, List[Any]]] = {}
+        counted_torrents: Set[Tuple[str, str]] = set()
+        associated_records: Dict[Tuple[str, str], List[Tuple[BrushTaskConfig, dict]]] = {}
+        downloader_helper = DownloaderHelper()
+
+        for task in self._task_configs.values():
+            torrent_tasks: Dict[str, dict] = self._get_task_data(task.id, "torrents") or {}
+            task_records[task.id] = torrent_tasks
+            for torrent_hash, torrent_task in torrent_tasks.items():
+                if torrent_task.get("deleted"):
+                    continue
+                torrent_key = (task.downloader, torrent_hash)
+                associated_records.setdefault(torrent_key, []).append((task, torrent_task))
+
+        for task in self._task_configs.values():
+            if not task.enabled:
+                continue
+            torrent_tasks = task_records[task.id]
+            if task.downloader not in downloader_cache:
+                service = downloader_helper.get_service(name=task.downloader)
+                if not service or not service.instance or service.instance.is_inactive():
+                    raise RuntimeError(
+                        f"全局动态删种无法获取下载器 [{task.downloader}] 实时状态，本轮已中止"
+                    )
+                torrents, error = service.instance.get_torrents()
+                if error:
+                    raise RuntimeError(
+                        f"全局动态删种获取下载器 [{task.downloader}] 种子失败，本轮已中止"
+                    )
+                downloader_cache[task.downloader] = (service, torrents or [])
+                services[task.downloader] = service
+
+            service, downloader_torrents = downloader_cache[task.downloader]
+            with self._task_scope(task.id):
+                downloader_torrent_map: Dict[str, Any] = {}
+                for torrent in downloader_torrents:
+                    torrent_hash = self.__get_hash(torrent)
+                    if torrent_hash:
+                        downloader_torrent_map[torrent_hash] = torrent
+                check_hashes = list(torrent_tasks)
+                check_torrents = [
+                    downloader_torrent_map[torrent_hash]
+                    for torrent_hash in check_hashes
+                    if torrent_hash in downloader_torrent_map
+                ]
+                self.__update_torrent_tasks_state(check_torrents, torrent_tasks)
+                self.__update_undeleted_torrents_missing_in_downloader(
+                    torrent_tasks,
+                    check_hashes,
+                    downloader_torrents,
+                )
+                self._save_task_data(task.id, "torrents", torrent_tasks)
+                for torrent in check_torrents:
+                    torrent_hash = self.__get_hash(torrent)
+                    torrent_task = torrent_tasks.get(torrent_hash)
+                    if not torrent_task or torrent_task.get("deleted"):
+                        continue
+                    torrent_key = (task.downloader, torrent_hash)
+                    if torrent_key not in counted_torrents:
+                        torrent_info = self.__get_torrent_info(torrent)
+                        total_size += float(
+                            torrent_info.get("total_size") or torrent_task.get("size") or 0
+                        )
+                        counted_torrents.add(torrent_key)
+
+                filtered_torrents = self.__filter_torrents_by_tag(check_torrents, task.delete_except_tags)
+                for torrent in filtered_torrents:
+                    torrent_hash = self.__get_hash(torrent)
+                    torrent_task = torrent_tasks.get(torrent_hash)
+                    if not torrent_task or torrent_task.get("deleted"):
+                        continue
+                    torrent_key = (task.downloader, torrent_hash)
+                    torrent_info = self.__get_torrent_info(torrent)
+                    pre_delete_reason = ""
+                    if not torrent_task.get("hit_and_run"):
+                        expired, expired_reason = self.__promotion_expired(torrent_info, torrent_task)
+                        timed_out = bool(
+                            task.download_time
+                            and not self._torrent_complete(torrent_info)
+                            and torrent_info.get("dltime", 0) >= float(task.download_time) * 3600
+                        )
+                        if expired:
+                            pre_delete_reason = expired_reason
+                        elif timed_out:
+                            pre_delete_reason = f"下载耗时达到 {task.download_time} 小时"
+                    should_delete, conditional_reason = self.__evaluate_conditions_for_delete(
+                        torrent_info,
+                        torrent_task,
+                    )
+                    torrent_size = float(torrent_info.get("total_size") or torrent_task.get("size") or 0)
+                    candidate_rows.setdefault(torrent_key, []).append(
+                        {
+                            "task": task,
+                            "torrent_hash": torrent_hash,
+                            "torrent_task": torrent_task,
+                            "downloader_name": task.downloader,
+                            "size": torrent_size,
+                            "pre_delete_reason": pre_delete_reason,
+                            "conditional_reason": conditional_reason if should_delete else "",
+                            "proxy_delete": task.proxy_delete,
+                            "completed": self._torrent_complete(torrent_info),
+                            "hit_and_run": bool(torrent_task.get("hit_and_run")),
+                            "seeding_time": torrent_info.get("seeding_time", 0),
+                        }
+                    )
+
+        candidates: List[dict] = []
+        for torrent_key, rows in candidate_rows.items():
+            associations = associated_records.get(torrent_key, [])
+            if len(rows) != len(associations):
+                continue
+            candidate = dict(rows[0])
+            candidate.update(
+                {
+                    "associated_records": associations,
+                    "proxy_delete": all(row["proxy_delete"] for row in rows),
+                    "completed": all(row["completed"] for row in rows),
+                    "hit_and_run": any(row["hit_and_run"] for row in rows),
+                    "pre_delete_reason": (
+                        rows[0]["pre_delete_reason"]
+                        if all(row["pre_delete_reason"] for row in rows)
+                        else ""
+                    ),
+                    "conditional_reason": (
+                        rows[0]["conditional_reason"]
+                        if all(row["conditional_reason"] for row in rows)
+                        else ""
+                    ),
+                    "seeding_time": max(row["seeding_time"] for row in rows),
+                    "task_condition_reasons": {
+                        row["task"].id: {
+                            "pre_delete_reason": row["pre_delete_reason"],
+                            "conditional_reason": row["conditional_reason"],
+                        }
+                        for row in rows
+                    },
+                }
+            )
+            candidates.append(candidate)
+        return candidates, total_size, task_records, services
+
+    def _send_global_dynamic_delete_summary(
+        self,
+        deleted_entries: List[dict],
+        remaining_size: float,
+    ) -> None:
+        """按受影响任务通知开关发送全局区间删种汇总"""
+        notified_tasks = {
+            task.id: task
+            for entry in deleted_entries
+            for task, _ in entry.get(
+                "associated_records",
+                [(entry["task"], entry.get("torrent_task"))],
+            )
+            if task.notify
+        }
+        if not notified_tasks:
+            return
+        task_names = "、".join(task.name for task in notified_tasks.values())
+        self.post_message(
+            mtype=NotificationType.SiteMessage,
+            title="【刷流任务全局动态删除】",
+            text=(
+                f"任务：{task_names}\n"
+                f"删除：{len(deleted_entries)} 个种子\n"
+                f"当前做种：{self.__bytes_to_gb(remaining_size):.1f} GB"
+            ),
+        )
+
+    def _run_global_dynamic_delete(self) -> int:
+        """串行执行跨任务、跨下载器的全局动态删种并返回成功删除数"""
+        if not self._global_dynamic_delete_enabled():
+            return 0
+        global_lock = getattr(self, "_global_delete_lock", None)
+        if global_lock is None:
+            self._global_delete_lock = threading.Lock()
+            global_lock = self._global_delete_lock
+        if not global_lock.acquire(blocking=False):
+            logger.info("已有全局动态删种正在执行，本轮跳过")
+            return 0
+
+        try:
+            with self._all_task_locks_scope():
+                candidates, total_size, task_records, services = self._collect_global_dynamic_delete_candidates()
+                limits = [
+                    float(value) * 1024 ** 3
+                    for value in str(self._global_delete_size_range).split("-")
+                ]
+                min_size = limits[0]
+                max_size = limits[1] if len(limits) > 1 else limits[0]
+                delete_plan, _, threshold_triggered = self._select_global_dynamic_deletions(
+                    candidates,
+                    total_size,
+                    min_size,
+                    max_size,
+                )
+                if not delete_plan:
+                    if threshold_triggered:
+                        logger.info(
+                            f"全局做种体积 {self.__bytes_to_gb(total_size):.1f} GB 已达到动态删种上限，"
+                            "但没有符合任务策略的可删除种子"
+                        )
+                    else:
+                        logger.info(
+                            f"全局做种体积 {self.__bytes_to_gb(total_size):.1f} GB，"
+                            f"未达到动态删种上限 {self.__bytes_to_gb(max_size):.1f} GB"
+                        )
+                    return 0
+
+                plan_by_downloader: Dict[str, List[dict]] = {}
+                for entry in delete_plan:
+                    plan_by_downloader.setdefault(entry["downloader_name"], []).append(entry)
+
+                deleted_entries: List[dict] = []
+                downloader_helper = DownloaderHelper()
+                for downloader_name, entries in plan_by_downloader.items():
+                    service = services.get(downloader_name)
+                    if not service or not service.instance:
+                        continue
+                    torrent_hashes = list(dict.fromkeys(entry["torrent_hash"] for entry in entries))
+                    if downloader_helper.is_downloader("qbittorrent", service=service):
+                        try:
+                            if getattr(service.instance, "qbc", None):
+                                service.instance.qbc.torrents_reannounce(torrent_hashes=torrent_hashes)
+                        except Exception as err:
+                            logger.warning(f"全局动态删种重新汇报下载器 [{downloader_name}] 失败：{str(err)}")
+                    try:
+                        if service.instance.delete_torrents(ids=torrent_hashes, delete_file=True):
+                            deleted_entries.extend(entries)
+                    except Exception as err:
+                        logger.error(
+                            f"全局动态删种调用下载器 [{downloader_name}] 删除失败：{str(err)}"
+                        )
+
+                deleted_at = time.time()
+                affected_task_ids: Set[str] = set()
+                recorded_entries: List[dict] = []
+                notification_entries: List[Tuple[BrushTaskConfig, dict, str]] = []
+                for entry in deleted_entries:
+                    torrent_hash = entry["torrent_hash"]
+                    entry_recorded = False
+                    for task, _ in entry.get(
+                        "associated_records",
+                        [(entry["task"], entry.get("torrent_task"))],
+                    ):
+                        torrent_task = task_records.get(task.id, {}).get(torrent_hash)
+                        if not torrent_task:
+                            continue
+                        delete_reason = entry.get("task_delete_reasons", {}).get(
+                            task.id,
+                            entry["delete_reason"],
+                        )
+                        torrent_task.update({"deleted": True, "deleted_time": deleted_at})
+                        affected_task_ids.add(task.id)
+                        notification_entries.append((task, torrent_task, delete_reason))
+                        entry_recorded = True
+                    if entry_recorded:
+                        recorded_entries.append(entry)
+
+                for affected_task_id in affected_task_ids:
+                    self._save_task_data(
+                        affected_task_id,
+                        "torrents",
+                        task_records[affected_task_id],
+                    )
+                    self._recalculate_statistics(affected_task_id)
+
+                for task, torrent_task, delete_reason in notification_entries:
+                    try:
+                        with self._task_scope(task.id):
+                            self.__send_delete_message(torrent_task, delete_reason)
+                    except Exception as err:
+                        logger.warning(f"全局动态删种发送任务 [{task.name}] 通知失败：{str(err)}")
+                    logger.info(
+                        f"全局动态删种删除任务 [{task.name}] 种子："
+                        f"{torrent_task.get('title')}，原因：{delete_reason}"
+                    )
+
+                remaining_size = max(
+                    total_size - sum(float(entry.get("size") or 0) for entry in deleted_entries),
+                    0,
+                )
+                if threshold_triggered and len(limits) > 1 and recorded_entries:
+                    try:
+                        self._send_global_dynamic_delete_summary(recorded_entries, remaining_size)
+                    except Exception as err:
+                        logger.warning(f"全局动态删种发送汇总通知失败：{str(err)}")
+                return len(recorded_entries)
+        finally:
+            global_lock.release()
+
+    def __delete_torrent_for_proxy(
+        self,
+        torrents: List[Any],
+        torrent_tasks: Dict[str, dict],
+    ) -> List[str]:
+        """按动态体积阈值执行前置、条件和兜底删种"""
+        task = self._get_task_config()
+        if not task or not task.proxy_delete or not task.delete_size_range:
+            return []
+        torrent_info_map = {
+            self.__get_hash(torrent): self.__get_torrent_info(torrent) for torrent in torrents
+        }
+        total_size = self.__calculate_seeding_torrents_size(torrent_tasks)
+        pre_delete_hashes = self.__delete_torrent_for_evaluate_proxy_pre_conditions(torrents, torrent_tasks)
+        total_size -= sum(torrent_info_map[item].get("total_size", 0) for item in pre_delete_hashes if item in torrent_info_map)
+        remaining_torrents = [torrent for torrent in torrents if self.__get_hash(torrent) not in pre_delete_hashes]
+        limits = [float(value) * 1024 ** 3 for value in task.delete_size_range.split("-")]
+        min_size = limits[0]
+        max_size = limits[1] if len(limits) > 1 else limits[0]
+        if total_size < max_size:
+            return pre_delete_hashes
+        delete_hashes = list(pre_delete_hashes)
+        conditional_hashes = self.__delete_torrent_for_evaluate_conditions(
+            remaining_torrents, torrent_tasks, dynamic=True
+        )
+        delete_hashes.extend(conditional_hashes)
+        total_size -= sum(
+            torrent_info_map[item].get("total_size", 0)
+            for item in conditional_hashes
+            if item in torrent_info_map
+        )
+        planned_hashes = set(delete_hashes)
+        remaining_hashes = [
+            torrent_hash
+            for torrent_hash in torrent_info_map
+            if torrent_hash and torrent_hash not in planned_hashes
+        ]
+        # qBittorrent 会把空哈希列表视为不限查询范围。
+        if total_size > min_size and remaining_hashes:
+            completed = self.downloader.get_completed_torrents(ids=remaining_hashes) or []
+            allowed_hashes = set(remaining_hashes)
+            candidates = []
+            for torrent in completed:
+                torrent_hash = self.__get_hash(torrent)
+                if torrent_hash not in allowed_hashes or torrent_tasks[torrent_hash].get("hit_and_run"):
+                    continue
+                candidates.append((torrent_hash, torrent_info_map[torrent_hash]))
+            candidates.sort(key=lambda item: item[1].get("seeding_time", 0), reverse=True)
+            for torrent_hash, torrent_info in candidates:
+                if total_size <= min_size:
+                    break
+                delete_hashes.append(torrent_hash)
+                total_size -= torrent_info.get("total_size", 0)
+                torrent_task = torrent_tasks.get(torrent_hash, {})
+                self.__send_delete_message(torrent_task, "触发动态删除阈值，系统按做种时间清理")
+        if len(limits) > 1 and delete_hashes:
+            self.__send_message(
+                "【刷流任务动态删除】",
+                f"任务：{task.name}\n删除：{len(delete_hashes)} 个种子\n当前做种：{self.__bytes_to_gb(total_size):.1f} GB",
+            )
+        return delete_hashes
+
+    def __update_undeleted_torrents_missing_in_downloader(
+        self,
+        torrent_tasks: Dict[str, dict],
+        torrent_check_hashes: List[str],
+        torrents: List[Any],
+    ) -> None:
+        """把下载器中已不存在但仍标记正常的记录更新为已删除"""
+        existing_hashes = set(self.__get_all_hashes(torrents))
+        missing_hashes = [
+            item for item in torrent_check_hashes
+            if item not in existing_hashes and not torrent_tasks[item].get("deleted")
+        ]
+        deleted_tasks: List[dict] = []
+        for torrent_hash in missing_hashes:
+            torrent_task = torrent_tasks[torrent_hash]
+            torrent_task.update({"deleted": True, "deleted_time": time.time()})
+            deleted_tasks.append(torrent_task)
+        if deleted_tasks:
+            self.__log_and_send_torrent_task_update_message(
+                "【刷流任务状态更新】", "更新为已删除", "下载器中找不到对应种子", deleted_tasks
+            )
+
+    def __convert_torrent_info_to_task(self, torrent: Any) -> dict:
+        """把下载器种子转换为当前任务的托管记录"""
+        torrent_info = self.__get_torrent_info(torrent)
+        site_id, site_name = self.__get_site_by_torrent(torrent)
+        task = self._get_task_config()
+        return {
+            "task_id": task.id if task else None,
+            "task_name": task.name if task else None,
+            "site": site_id,
+            "site_name": site_name,
+            "title": torrent_info.get("title", ""),
+            "size": torrent_info.get("total_size", 0),
+            "pubdate": None,
+            "description": None,
+            "page_url": None,
+            "date_elapsed": None,
+            "freedate": None,
+            "uploadvolumefactor": None,
+            "downloadvolumefactor": None,
+            "hit_and_run": False,
+            "volume_factor": None,
+            "freedate_diff": None,
+            "ratio": torrent_info.get("ratio", 0),
+            "downloaded": torrent_info.get("downloaded", 0),
+            "progress": torrent_info.get("progress"),
+            "uploaded": torrent_info.get("uploaded", 0),
+            "seeding_time": torrent_info.get("seeding_time", 0),
+            "deleted": False,
+            "time": torrent_info.get("add_on", time.time()),
+        }
+
+    @staticmethod
+    def __get_redict_url(
+        url: str,
+        proxies: str = None,
+        ua: str = None,
+        cookie: str = None,
+    ) -> Optional[str]:
+        """解析带请求参数的跳转下载链接并返回真实地址"""
+        match = re.search(r"\[(.*)](.*)", url)
+        if not match:
+            return None
+        base64_str, request_url = match.group(1), match.group(2)
+        if not base64_str:
+            return request_url
+        try:
+            request_text = base64.b64decode(base64_str.encode("utf-8")).decode("utf-8")
+            request_params: Dict[str, dict] = json.loads(request_text)
+        except (ValueError, UnicodeDecodeError) as err:
+            logger.error(f"解析种子跳转下载参数失败：{str(err)}")
+            return None
+        if not request_params.get("cookie"):
+            cookie = None
+        headers = request_params.get("header") or None
+        request = RequestUtils(ua=ua, proxies=proxies, cookies=cookie, headers=headers)
+        if request_params.get("method") == "get":
+            response = request.get_res(request_url, params=request_params.get("params"))
+        else:
+            response = request.post_res(request_url, params=request_params.get("params"))
+        if not response:
+            return None
+        result_path = request_params.get("result")
+        if not result_path:
+            return response.text
+        data = response.json()
+        success_key = request_params.get("success")
+        if success_key and not data.get(success_key):
+            return None
+        for key in str(result_path).split("."):
+            if not isinstance(data, dict):
+                return None
+            data = data.get(key)
+            if data is None:
+                return None
+        result_url_path = request_params.get("result_path")
+        result_query_param = request_params.get("result_query_param")
+        if result_url_path and result_query_param:
+            result_url = urljoin(
+                f"{str(request_params.get('result_base_url')).rstrip('/')}/",
+                str(result_url_path).lstrip("/"),
+            )
+            return f"{result_url}?{urlencode({result_query_param: data})}"
+        return str(data)
+
+    @staticmethod
+    def __reset_download_url(torrent_url: str, site_id: int) -> str:
+        """为支持的 NexusPHP 站点追加跳过下载提示参数"""
+        try:
+            if not torrent_url or torrent_url.startswith("magnet"):
+                return torrent_url
+            site = next(
+                (item for item in SitesHelper().get_indexers() if item.get("id") == site_id),
+                None,
+            )
+            if not site or site.get("name") in {"天空"} or not site.get("schema", "").startswith("Nexus"):
+                return torrent_url
+            parsed_url = urlparse(torrent_url)
+            query_params = dict(parse_qsl(parsed_url.query))
+            query_params["letdown"] = "1"
+            return str(urlunparse(parsed_url._replace(query=urlencode(query_params))))
+        except Exception as err:
+            logger.error(f"处理种子下载提示地址失败：{str(err)}")
+            return torrent_url
+
+    @staticmethod
+    def __torrent_content_is_valid(content: Union[str, bytes]) -> bool:
+        """校验间接下载响应是否为可解析且包含文件的种子内容。"""
+        if not isinstance(content, bytes) or not content:
+            return False
+        try:
+            torrent = Torrent.from_string(content)
+            return bool(getattr(torrent, "files", None))
+        except Exception:
+            return False
+
+    @staticmethod
+    def __response_message(response: Any) -> Optional[str]:
+        """提取站点响应中的短错误消息，避免把完整响应写入日志。"""
+        try:
+            payload = response.json()
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        for key in ("message", "msg", "error"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:200]
         return None
 
-    def _migrate_policy(self, state: dict) -> None:
-        """规则版本升级后，清掉历史 review 记录，让它们在下一轮按新规则重评一次。"""
-        try:
-            stored = int(self.get_data("policy_ver") or 0)
-        except Exception:
-            stored = 0
-        if stored >= POLICY_VER:
-            return
-        removed = 0
-        for h, rec in list(state.items()):
-            if (rec or {}).get("status") == "review":
-                state.pop(h, None)
-                removed += 1
-        if removed:
-            self.save_data("state_v2", state)
-        self.save_data("policy_ver", POLICY_VER)
-        logger.info(f"刷流直传：规则版本升级 v{stored}→v{POLICY_VER}，重评历史拒绝 {removed} 条")
+    @staticmethod
+    def __download_failure_key(torrent: TorrentInfo) -> Optional[str]:
+        """按任务、站点和候选身份生成不含下载凭据的退避指纹。"""
+        identity = "\x1f".join(
+            str(value or "")
+            for value in (
+                torrent.site,
+                torrent.page_url,
+                torrent.title,
+                torrent.size,
+                torrent.pubdate,
+                torrent.enclosure,
+            )
+        )
+        if not identity.strip("\x1f"):
+            return None
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
-    def _prune_state(self, state: dict, live_hashes: set) -> None:
-        """清理已不在 QB 里的历史台账（BrushFlow 删种后），防 state_v2 无限增长。"""
-        pruned = 0
+    def __active_download_failures(self) -> Dict[str, dict]:
+        """读取并清理当前任务尚未到期的间接下载退避记录。"""
+        stored = self._current_task_data("download_failures", {})
+        if not isinstance(stored, dict):
+            return {}
         now = time.time()
-        for h, rec in list(state.items()):
-            if h in live_hashes:
+        active: Dict[str, dict] = {}
+        for key, record in stored.items():
+            if not isinstance(record, dict):
                 continue
-            if (rec or {}).get("status") == "copying":
-                continue
-            if now - float((rec or {}).get("ts") or 0) < 86400:
-                continue
-            state.pop(h, None)
-            pruned += 1
-        if pruned:
-            logger.info(f"刷流直传：清理已删除种子的历史台账 {pruned} 条")
-
-    def scan(self) -> None:
-        if not self._enabled:
-            return
-        client = self._qb_client()
-        if not client:
-            logger.warning("刷流直传：没有可用的 qbittorrent 下载器")
-            return
-        state: dict = self.get_data("state_v2") or {}
-        self._migrate_policy(state)
-        try:
-            torrents = client.torrents_info()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"刷流直传：列举种子失败: {e}")
-            return
-        self._prune_state(state, {getattr(t, "hash", "") for t in torrents})
-        started = time.time()
-        for t in torrents:
-            if time.time() - started > 50:
-                logger.info("刷流直传：本轮扫描超过 50 秒，剩余种子下一轮继续")
-                break
             try:
-                self._process_torrent(t, state, client)
-            except Exception as e:  # noqa: BLE001
-                h = getattr(t, "hash", "")
-                logger.warning(f"刷流直传：处理种子异常 {getattr(t,'name','')}: {e}")
-                if h:
-                    self._schedule_retry(state, h, getattr(t, "name", ""), f"处理异常: {e}")
-                    self.save_data("state_v2", state)
-        self.save_data("state_v2", state)
+                retry_after = float(record.get("retry_after", 0))
+            except (TypeError, ValueError):
+                continue
+            if retry_after > now:
+                active[str(key)] = record
+        if len(active) != len(stored):
+            self._save_current_task_data("download_failures", active)
+        return active
 
-    def _process_torrent(self, t, state: dict, client) -> None:
-        save_path = getattr(t, "save_path", "") or ""
-        if not save_path.startswith(self._save_prefix):
-            return
-        h = getattr(t, "hash", "")
-        name = getattr(t, "name", "")
-        rec = state.get(h)
-        self._retry_attempts = int((rec or {}).get("attempts") or 0)
-        if rec and rec.get("status") == "review" and str(rec.get("reason", "")).startswith("视频文件数="):
-            state.pop(h, None)
-            rec = None
-        if rec:
-            st = rec.get("status")
-            if st in ("done", "review"):
-                return
-            if st == "copying":
-                result, reason = self._check_copying(rec)
-                if result == "done":
-                    self.save_data("state_v2", state)
-                    return
-                if result == "error":
-                    self._schedule_retry(state, h, name, reason)
-                elif time.time() - float(rec.get("copy_started") or rec.get("ts") or 0) > COPY_TIMEOUT:
-                    self._schedule_retry(state, h, name, "复制超时（2 小时）")
-                self.save_data("state_v2", state)
-                return
-            if st == "retry":
-                if time.time() < float(rec.get("next_ts") or 0):
-                    return
-                state.pop(h, None)
-                rec = None
-            elif st == "waiting":
-                # 继续往下走：若文件已就绪则重新处理
-                pass
-            elif st == "error":
-                state.pop(h, None)
-                rec = None
-            elif st == "planned" and self._dry_run:
-                return
-        if (getattr(t, "progress", 0) or 0) < 0.999:
-            return
-        try:
-            files = client.torrents_files(torrent_hash=h)
-        except Exception as e:  # noqa: BLE001
-            self._schedule_retry(state, h, name, f"读取文件列表失败: {e}")
-            self.save_data("state_v2", state)
-            return
-        picked, code, ignored = self._select_video(files)
-        if code == "no_files":
-            attempts = int((state.get(h) or {}).get("attempts") or 0) + 1
-            if attempts > 10:
-                state[h] = {"status": "review", "name": name, "reason": "文件未就绪超时（10 次）",
-                            "attempts": attempts, "ts": time.time()}
-                logger.info(f"刷流直传：REJECT {name} → 文件未就绪超时")
-            else:
-                state[h] = {"status": "waiting", "name": name, "attempts": attempts, "ts": time.time()}
-                if attempts <= 2 or attempts in (5, 10):
-                    logger.info(f"刷流直传：文件未就绪，等待（第{attempts}次） {name}")
-            self.save_data("state_v2", state)
-            return
-        if code == "disc":
-            state[h] = {"status": "review", "name": name, "reason": "蓝光原盘（口径：不收）", "ts": time.time()}
-            logger.info(f"刷流直传：REJECT {name} → 蓝光原盘")
-            self.save_data("state_v2", state)
-            return
-        if code == "aux_only":
-            state[h] = {"status": "review", "name": name, "reason": "仅样片/花絮，无正片", "ts": time.time()}
-            self.save_data("state_v2", state)
-            return
-        if code == "tv":
-            state[h] = {"status": "review", "name": name, "reason": "剧集（口径：不收剧集）", "ts": time.time()}
-            logger.info(f"刷流直传：REJECT {name} → 剧集")
-            self.save_data("state_v2", state)
-            return
-        if code == "multi":
-            state[h] = {"status": "review", "name": name,
-                        "reason": f"视频文件数={ignored}（疑似剧集/合集）", "ts": time.time()}
-            self.save_data("state_v2", state)
-            return
-        video = {"name": picked.name, "size": picked.size}
-        meta = self._parse_release(video["name"])
-        if meta["is_tv"]:
-            state[h] = {"status": "review", "name": name, "reason": "剧集（口径：不收剧集）",
-                        "meta": meta, "ts": time.time()}
-            self.save_data("state_v2", state)
-            return
-        tmdb = self._tmdb_search(meta["cn"] or meta["title"], meta["year"], meta["is_tv"],
-                                extra_variants=meta.get("variants"))
-        if not tmdb:
-            if getattr(self, "_tmdb_transient", False):
-                self._schedule_retry(state, h, name, "TMDB 查询失败（网络/接口）")
-            else:
-                # 不直接永久拒绝：自动重试 3 次（TMDB 索引/译名延迟、搜索偶发失败都可能自愈）
-                self._schedule_retry(state, h, name, "TMDB 未识别（自动重试）")
-            self.save_data("state_v2", state)
-            return
-        genre_ok, genre_reason, genre_detail = self._genre_check(tmdb, meta["is_tv"])
-        if not genre_ok:
-            if "获取失败" in genre_reason:
-                self._schedule_retry(state, h, name, genre_reason)
-            else:
-                state[h] = {"status": "review", "name": name, "reason": genre_reason,
-                            "meta": meta, "tmdb": tmdb.get("id"),
-                            "genres": [g.get("name") for g in ((genre_detail or {}).get("genres") or []) if isinstance(g, dict)],
-                            "ts": time.time()}
-                logger.info(f"刷流直传：REJECT {name} → {genre_reason}")
-            self.save_data("state_v2", state)
-            return
-        imdb_bad, imdb_reason, imdb_kind = self._imdb_adult_check(tmdb)
-        if imdb_bad:
-            state[h] = {"status": "review", "name": name, "reason": imdb_reason,
-                        "meta": meta, "tmdb": tmdb.get("id"), "ts": time.time()}
-            logger.info(f"刷流直传：REJECT {name} → {imdb_reason}")
-            self.save_data("state_v2", state)
-            return
-        if imdb_kind in ("not_ready", "error"):
-            self._schedule_retry(state, h, name, imdb_reason)
-            self.save_data("state_v2", state)
-            return
-        # TMDB 匹配校验：实际时长 vs TMDB runtime（电影）
-        tmdb_runtime = (genre_detail or {}).get("runtime")
-        duration = self._media_duration(video)
-        if tmdb_runtime and duration:
-            diff_min = abs(duration / 60.0 - float(tmdb_runtime))
-            if diff_min > 5:
-                state[h] = {"status": "review", "name": name,
-                            "reason": f"TMDB 匹配存疑（时长 {duration/60:.0f} 分钟 vs {tmdb_runtime} 分钟）",
-                            "meta": meta, "tmdb": tmdb.get("id"), "ts": time.time()}
-                logger.info(f"刷流直传：REJECT {name} → TMDB 匹配存疑（时长）")
-                self.save_data("state_v2", state)
-                return
-        chs_meta = {"tmdb_lang": tmdb.get("original_language"),
-                    "tmdb_title": tmdb.get("title") or tmdb.get("name")}
-        chs_ok, chs_reason = (True, "未检查") if not self._require_chs else self._has_chs_cached(video, files, chs_meta)
-        if self._require_chs and not chs_ok and "执行失败" in chs_reason:
-            self._schedule_retry(state, h, name, f"中字检测失败: {chs_reason}")
-            self.save_data("state_v2", state)
-            return
-        audio_ok, audio_reason = self._audio_check(video)
-        if not audio_ok:
-            if "检测失败" in audio_reason or "未发现音频流" in audio_reason:
-                self._schedule_retry(state, h, name, audio_reason)
-            else:
-                state[h] = {"status": "review", "name": name, "reason": audio_reason,
-                            "meta": meta, "tmdb": tmdb.get("id"), "ts": time.time()}
-                logger.info(f"刷流直传：REJECT {name} → {audio_reason}")
-            self.save_data("state_v2", state)
-            return
-        ok, reason = self._judge(meta, video, chs_ok, chs_reason)
-        if not ok:
-            state[h] = {"status": "review", "name": name, "reason": reason, "meta": meta, "ts": time.time()}
-            logger.info(f"刷流直传：REJECT {name} → {reason}")
-            self.save_data("state_v2", state)
-            return
-        year, folder, fname = self._build_names(meta, tmdb, video)
-        src = f"{self._src_prefix}/{video['name'].lstrip('/')}"
-        dst_dir = f"{self._dest_root}/{folder}"
-        rec = {"status": "copying" if not self._dry_run else "planned",
-               "attempts": getattr(self, "_retry_attempts", 0),
-               "name": name, "title": tmdb.get("title") or tmdb.get("name"),
-               "year": year, "tmdb": tmdb.get("id"), "src": src, "dst_dir": dst_dir,
-               "orig_name": os.path.basename(video["name"]), "target_name": fname,
-               "size": video["size"], "audio": audio_reason, "ts": time.time()}
-        if self._dry_run:
-            logger.info(f"刷流直传：PLAN {src} → {dst_dir}/{fname}")
-            state[h] = rec
-            self.save_data("state_v2", state)
-            return
-        # 去重：目标已存在（校验大小）→ done；目标目录有残留原名文件 → 进入复制检查/重命名
-        try:
-            found_t = self._cd2_find(dst_dir, f"{dst_dir}/{fname}")
-        except Exception as e:  # noqa: BLE001
-            self._schedule_retry(state, h, name, f"CD2 去重查询失败: {e}")
-            self.save_data("state_v2", state)
-            return
-        if found_t:
-            fsize = self._size_of(found_t)
-            if rec["size"] and fsize and int(rec["size"]) != fsize:
-                self._schedule_retry(state, h, name, f"目标已存在但大小不一致（{fsize} vs {int(rec['size'])}）")
-                self.save_data("state_v2", state)
-                return
-            rec["status"] = "done"
-            rec["finished"] = time.time()
-            state[h] = rec
-            logger.info(f"刷流直传：目标已存在，跳过 {dst_dir}/{fname}")
-            self.save_data("state_v2", state)
-            return
-        try:
-            found_o = self._cd2_find(dst_dir, f"{dst_dir}/{rec['orig_name']}")
-        except Exception as e:  # noqa: BLE001
-            self._schedule_retry(state, h, name, f"CD2 查询残留文件失败: {e}")
-            self.save_data("state_v2", state)
-            return
-        if found_o:
-            rec["copy_started"] = time.time()
-            state[h] = rec
-            logger.info(f"刷流直传：发现残留原文件，进入重命名流程 {dst_dir}/{rec['orig_name']}")
-            self.save_data("state_v2", state)
-            return
-        try:
-            self._cd2_checked("CreateFolder", {"parentPath": self._dest_root, "folderName": folder})
-        except Exception as e:  # noqa: BLE001
-            self._schedule_retry(state, h, name, f"建目录失败: {e}")
-            self.save_data("state_v2", state)
-            return
-        existing = self._copy_task_of(src, dst_dir)
-        if existing and existing.get("status") != "Failed":
-            rec["copy_started"] = time.time()
-            state[h] = rec
-            logger.info(f"刷流直传：已存在复制任务（{existing.get('status')}），等待完成")
-            self.save_data("state_v2", state)
-            return
-        rec["copy_started"] = time.time()
-        state[h] = rec
-        self.save_data("state_v2", state)  # 先落盘，避免 CopyFile 后崩溃导致重复
-        try:
-            self._cd2_checked("CopyFile", {"theFilePaths": [src], "destPath": dst_dir,
-                                           "conflictPolicy": "Rename"}, timeout=120)
-            logger.info(f"刷流直传：COPY {src} → {dst_dir}/{fname}")
-        except Exception as e:  # noqa: BLE001
-            self._schedule_retry(state, h, name, f"复制失败: {e}")
-        self.save_data("state_v2", state)
+    def __download_failure_reason(self, torrent: TorrentInfo) -> Optional[str]:
+        """返回候选尚未结束的退避原因；已过期记录会被自动清理。"""
+        key = self.__download_failure_key(torrent)
+        if not key:
+            return None
+        record = self.__active_download_failures().get(key)
+        if not record:
+            return None
+        reason = str(record.get("message") or "间接下载暂时退避").strip()
+        return reason or "间接下载暂时退避"
 
-    def _check_copying(self, rec: dict):
-        """返回 (result, reason)；result: done / copying / error。"""
-        folder = rec["dst_dir"]
-        target_name = rec["target_name"]
+    def __record_download_failure(self, torrent: TorrentInfo, message: str) -> None:
+        """记录间接下载候选至本地时区次日，避免同一资源反复消耗站点额度。"""
+        key = self.__download_failure_key(torrent)
+        if not key:
+            return
+        failures = self.__active_download_failures()
+        reason = str(message or "间接下载返回内容无效").strip()[:200]
+        now = datetime.now(ZoneInfo(settings.TZ))
+        next_day = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        failures[key] = {
+            "retry_after": next_day.timestamp(),
+            "message": reason or "间接下载返回内容无效",
+        }
+        if len(failures) > 256:
+            failures = dict(
+                sorted(
+                    failures.items(),
+                    key=lambda item: float(item[1].get("retry_after", 0)),
+                    reverse=True,
+                )[:256]
+            )
+        self._save_current_task_data("download_failures", failures)
+
+    def __download_indirect_content(
+        self,
+        torrent: TorrentInfo,
+        torrent_url: str,
+        proxies: Any,
+    ) -> Optional[Union[str, bytes]]:
+        """下载并校验间接地址，拒绝把站点 JSON 或页面内容传给下载器。"""
+        if torrent_url.startswith("magnet:"):
+            return torrent_url
+        response = RequestUtils(cookies=None, proxies=proxies, ua=torrent.site_ua).get_res(
+            url=torrent_url
+        )
+        if not response or not response.ok:
+            status = getattr(response, "status_code", None) if response else None
+            message = self.__response_message(response) if response else None
+            reason = message or (f"HTTP {status}" if status else "无法打开下载地址")
+            logger.warning(f"刷流任务间接下载失败：{reason}：{torrent.title}")
+            return None
+        content = response.content
+        if isinstance(content, bytes) and content.startswith(b"magnet:"):
+            return content.decode("utf-8", errors="ignore")
+        if self.__torrent_content_is_valid(content):
+            return content
+        message = self.__response_message(response) or "返回内容不是有效的种子文件"
+        self.__record_download_failure(torrent, message)
+        task = self._get_task_config()
+        logger.error(
+            f"刷流任务 [{task.name if task else '未知'}] 间接下载失败：{message}：{torrent.title}"
+        )
+        return None
+
+    def __download(self, torrent: TorrentInfo) -> Optional[str]:
+        """按当前任务配置向 qBittorrent 或 Transmission 添加种子"""
+        task = self._get_task_config()
+        if not task or not torrent.enclosure:
+            logger.error(f"获取种子下载链接失败：{torrent.title}")
+            return None
+        up_speed = int(task.up_speed) if task.up_speed else None
+        down_speed = int(task.dl_speed) if task.dl_speed else None
+        torrent_content: Union[str, bytes] = torrent.enclosure
+        proxies = settings.PROXY if torrent.site_proxy else None
+        cookies = torrent.site_cookie
+        indirect_download = isinstance(torrent_content, str) and torrent_content.startswith("[")
+        if indirect_download:
+            if failure_reason := self.__download_failure_reason(torrent):
+                logger.info(f"刷流任务 [{task.name}] 跳过当日退避种子：{torrent.title}（{failure_reason}）")
+                return None
+            torrent_content = self.__get_redict_url(
+                torrent_content,
+                proxies=proxies,
+                ua=torrent.site_ua,
+                cookie=cookies,
+            )
+            cookies = None
+        if not torrent_content:
+            return None
+        if task.site_skip_tips and isinstance(torrent_content, str):
+            torrent_content = self.__reset_download_url(torrent_content, torrent.site)
+        if indirect_download:
+            torrent_content = self.__download_indirect_content(torrent, torrent_content, proxies)
+            if not torrent_content:
+                return None
+        if isinstance(torrent_content, str) and not torrent_content.startswith("magnet") and not indirect_download:
+            # 站点可能返回登录页或首次下载确认页；交给主程序下载链校验并完成确认，避免把 HTML 传给下载器。
+            download_torrent = copy.copy(torrent)
+            download_torrent.enclosure = torrent_content
+            download_torrent.site_cookie = cookies
+            torrent_content, _, _ = DownloadChain().download_torrent(download_torrent)
+            if not torrent_content:
+                logger.error(f"刷流任务 [{task.name}] 获取有效种子文件失败：{torrent.title}")
+                return None
+        downloader = self.downloader
+        service = self.service_info
+        if not downloader or not service:
+            return None
+        downloader_helper = DownloaderHelper()
+        if downloader_helper.is_downloader("qbittorrent", service=service):
+            up_limit = up_speed * 1024 if up_speed else None
+            down_limit = down_speed * 1024 if down_speed else None
+            random_tag = StringUtils.generate_random_str(10)
+            if isinstance(torrent_content, str) and not torrent_content.startswith("magnet"):
+                response = RequestUtils(cookies=cookies, proxies=proxies, ua=torrent.site_ua).get_res(
+                    url=torrent_content
+                )
+                if response and response.ok:
+                    torrent_content = response.content
+            if not downloader.add_torrent(
+                content=torrent_content,
+                download_dir=task.save_path,
+                cookie=cookies,
+                category=task.qb_category,
+                tag=[task.brush_tag, random_tag],
+                upload_limit=up_limit,
+                download_limit=down_limit,
+            ):
+                return None
+            torrent_hash = downloader.get_torrent_id_by_tag(tags=random_tag)
+            if not torrent_hash:
+                logger.error(f"刷流任务 [{task.name}] 获取种子 Hash 失败")
+            return torrent_hash
+        if downloader_helper.is_downloader("transmission", service=service):
+            if isinstance(torrent_content, str) and not torrent_content.startswith("magnet"):
+                response = RequestUtils(cookies=cookies, proxies=proxies, ua=torrent.site_ua).get_res(
+                    url=torrent_content
+                )
+                if response and response.ok:
+                    torrent_content = response.content
+            added_torrent = downloader.add_torrent(
+                content=torrent_content,
+                download_dir=task.save_path,
+                cookie=cookies,
+                labels=[task.brush_tag],
+            )
+            if not added_torrent:
+                return None
+            if task.up_speed or task.dl_speed:
+                downloader.change_torrent(
+                    hash_string=added_torrent.hashString,
+                    upload_limit=up_speed,
+                    download_limit=down_speed,
+                )
+            return added_torrent.hashString
+        return None
+
+    def __qb_torrents_reannounce(self, torrent_hashes: List[str]) -> None:
+        """删除 qBittorrent 种子前强制重新汇报 Tracker"""
+        downloader = self.downloader
+        if not downloader or not getattr(downloader, "qbc", None) or not torrent_hashes:
+            return
         try:
-            found_t = self._cd2_find(folder, f"{folder}/{target_name}")
-        except Exception:
-            return "copying", "CD2 查询失败，稍后重试"
-        if found_t:
-            fsize = self._size_of(found_t)
-            rec_size = int(rec.get("size") or 0)
-            if rec_size and fsize and fsize != rec_size:
-                return "error", f"目标文件大小不一致（{fsize} vs {rec_size}）"
-            rec["status"] = "done"
-            rec["finished"] = time.time()
-            logger.info(f"刷流直传：DONE {folder}/{target_name}")
-            return "done", "已上传"
-        orig = f"{folder}/{rec['orig_name']}"
+            downloader.qbc.torrents_reannounce(torrent_hashes=torrent_hashes)
+        except Exception as err:
+            logger.error(f"强制重新汇报 Tracker 失败：{str(err)}")
+
+    def __get_hash(self, torrent: Any) -> str:
+        """兼容获取 qBittorrent 与 Transmission 种子 Hash"""
         try:
-            found_o = self._cd2_find(folder, orig)
-        except Exception:
-            return "copying", "CD2 查询失败，稍后重试"
-        if found_o:
-            if os.path.basename(found_o.get("fullPathName", "")) != target_name:
-                try:
-                    self._cd2_checked("RenameFile", {"theFilePath": found_o["fullPathName"],
-                                                     "newName": target_name})
-                    logger.info(f"刷流直传：RENAME → {target_name}")
-                except Exception as e:  # noqa: BLE001
-                    return "copying", f"重命名失败，稍后重试: {e}"
-            rec["status"] = "done"
-            rec["finished"] = time.time()
-            logger.info(f"刷流直传：DONE {folder}/{target_name}")
-            return "done", "已上传"
-        task = self._copy_task_of(rec["src"], folder)
-        if task:
-            status = str(task.get("status") or "")
-            if status == "Failed":
-                return "error", f"复制任务失败: {task.get('errors') or '未知'}"
-            if status == "Completed":
-                try:
-                    up = int(task.get("uploadedBytes") or 0)
-                    total = int(task.get("totalBytes") or 0)
-                    failed = int(task.get("failedFiles") or 0)
-                except Exception:
-                    up = total = failed = 0
-                if failed or (total and up != total):
-                    return "error", f"复制任务字节不一致（{up}/{total}，failed={failed}）"
-                return "copying", "复制任务已完成，等待目标文件出现"
-        return "copying", "复制中"
+            service = self.service_info
+            if service and DownloaderHelper().is_downloader("qbittorrent", service=service):
+                return torrent.get("hash") or ""
+            return getattr(torrent, "hashString", "") or ""
+        except Exception as err:
+            logger.error(f"获取种子 Hash 失败：{str(err)}")
+            return ""
+
+    def __get_all_hashes(self, torrents: List[Any]) -> List[str]:
+        """提取下载器种子列表中的全部有效 Hash"""
+        return [torrent_hash for torrent in torrents if (torrent_hash := self.__get_hash(torrent))]
+
+    def __get_label(self, torrent: Any) -> List[str]:
+        """兼容获取 qBittorrent 标签和 Transmission Labels"""
+        try:
+            service = self.service_info
+            if service and DownloaderHelper().is_downloader("qbittorrent", service=service):
+                return [item.strip() for item in str(torrent.get("tags") or "").split(",") if item.strip()]
+            return [str(item).strip() for item in getattr(torrent, "labels", None) or [] if str(item).strip()]
+        except Exception as err:
+            logger.error(f"获取种子标签失败：{str(err)}")
+            return []
+
+    @staticmethod
+    def _torrent_complete(torrent_info: dict) -> bool:
+        """按下载器实际完成度判断，旧记录缺少进度时兼容原下载量判断。"""
+        try:
+            progress = torrent_info.get("progress")
+            if progress is not None:
+                return float(progress) >= 1
+            size = float(torrent_info.get("total_size") or torrent_info.get("size") or 0)
+            downloaded = float(torrent_info.get("downloaded") or 0)
+            return size > 0 and downloaded >= size
+        except (TypeError, ValueError):
+            return False
+
+    def __get_torrent_info(self, torrent: Any) -> dict:
+        """统一提取 qBittorrent 与 transmission-rpc v7 种子状态"""
+        now_timestamp = int(time.time())
+        service = self.service_info
+        if service and DownloaderHelper().is_downloader("qbittorrent", service=service):
+            torrent_id = torrent.get("hash")
+            title = torrent.get("name")
+            added_on = torrent.get("added_on") or 0
+            completion_on = torrent.get("completion_on") or 0
+            last_activity = torrent.get("last_activity") or 0
+            dltime = now_timestamp - added_on if added_on > 0 else 0
+            seeding_time = now_timestamp - completion_on if completion_on > 0 else 0
+            iatime = now_timestamp - last_activity if last_activity > 0 else 0
+            ratio = torrent.get("ratio") or 0
+            uploaded = torrent.get("uploaded") or 0
+            progress = torrent.get("progress")
+            downloaded = torrent.get("downloaded") or 0
+            total_size = torrent.get("total_size") or 0
+            tags = torrent.get("tags") or ""
+            tracker = torrent.get("tracker") or ""
+        else:
+            torrent_id = getattr(torrent, "hashString", "")
+            title = getattr(torrent, "name", "")
+            done_date = getattr(torrent, "done_date", None) or getattr(torrent, "date_done", None)
+            added_date = getattr(torrent, "added_date", None) or getattr(torrent, "date_added", None)
+            activity_date = getattr(torrent, "activity_date", None) or getattr(torrent, "date_active", None)
+            done_timestamp = int(done_date.timestamp()) if done_date and done_date.timestamp() > 0 else 0
+            added_on = int(added_date.timestamp()) if added_date and added_date.timestamp() > 0 else 0
+            activity_timestamp = int(activity_date.timestamp()) if activity_date and activity_date.timestamp() > 0 else 0
+            seeding_time = now_timestamp - done_timestamp if done_timestamp else 0
+            dltime = now_timestamp - added_on if added_on else 0
+            iatime = now_timestamp - activity_timestamp if activity_timestamp else 0
+            total_size = getattr(torrent, "total_size", 0) or 0
+            progress = getattr(torrent, "progress", 0) or 0
+            progress = progress / 100
+            downloaded = getattr(torrent, "downloaded_ever", None)
+            if downloaded is None:
+                downloaded = int(total_size * progress)
+            ratio = getattr(torrent, "ratio", 0) or 0
+            uploaded = getattr(torrent, "uploaded_ever", None)
+            if uploaded is None:
+                uploaded = int(downloaded * ratio)
+            tags = getattr(torrent, "labels", None) or ""
+            tracker_list = getattr(torrent, "tracker_list", None)
+            tracker = tracker_list[0] if tracker_list else ""
+        avg_upspeed = int(uploaded / dltime) if dltime else uploaded
+        return {
+            "hash": torrent_id,
+            "title": title,
+            "seeding_time": seeding_time,
+            "ratio": ratio,
+            "uploaded": uploaded,
+            "downloaded": downloaded,
+            "progress": progress,
+            "avg_upspeed": avg_upspeed,
+            "iatime": iatime,
+            "dltime": dltime,
+            "total_size": total_size,
+            "add_time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(added_on)),
+            "add_on": added_on,
+            "tags": tags,
+            "tracker": tracker,
+        }
+
+    def __get_average_bandwidth(
+        self,
+        sample_count: int = 5,
+        interval: float = 3.0,
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """多次采样所有下载器带宽并返回平均值"""
+        upload_speeds: List[float] = []
+        download_speeds: List[float] = []
+        for index in range(sample_count):
+            downloader_info = self.__get_downloader_info()
+            if downloader_info:
+                upload_speeds.append(downloader_info.upload_speed or 0)
+                download_speeds.append(downloader_info.download_speed or 0)
+            if index < sample_count - 1:
+                time.sleep(interval)
+        if not upload_speeds or not download_speeds:
+            return None, None
+        return sum(upload_speeds) / len(upload_speeds), sum(download_speeds) / len(download_speeds)
+
+    def __get_downloader_info(self) -> schemas.DownloaderInfo:
+        """通过插件链汇总当前所有下载器的实时传输信息"""
+        result = schemas.DownloaderInfo()
+        transfer_infos = self.chain.run_module("downloader_info")
+        for transfer_info in transfer_infos or []:
+            result.download_speed += transfer_info.download_speed
+            result.upload_speed += transfer_info.upload_speed
+            result.download_size += transfer_info.download_size
+            result.upload_size += transfer_info.upload_size
+        return result
+
+    def __get_downloading_count(self) -> int:
+        """获取带当前任务唯一标签的下载中种子数量"""
+        task = self._get_task_config()
+        downloader = self.downloader
+        if not task or not downloader:
+            return 0
+        try:
+            torrents = downloader.get_downloading_torrents(tags=task.brush_tag)
+            return len(torrents or [])
+        except Exception as err:
+            logger.error(f"获取任务 [{task.name}] 下载数量失败：{str(err)}")
+            return 0
+
+    def __get_global_downloading_count(self) -> int:
+        """按下载器去重汇总带全局刷流标签或任务标签的下载中种子数量。"""
+        total_count = 0
+        downloader_names = {task.downloader for task in self._task_configs.values() if task.downloader}
+        downloader_helper = DownloaderHelper()
+        for downloader_name in downloader_names:
+            try:
+                service = downloader_helper.get_service(name=downloader_name)
+                if not service or not service.instance:
+                    continue
+                task_tags = {
+                    task.brush_tag for task in self._task_configs.values() if task.downloader == downloader_name
+                } | {self.GLOBAL_BRUSH_TAG}
+                torrents = service.instance.get_downloading_torrents()
+                total_count += sum(
+                    1 for torrent in torrents or [] if task_tags.intersection(self.__get_label(torrent))
+                )
+            except Exception as err:
+                logger.error(f"获取下载器 [{downloader_name}] 全局刷流下载数量失败：{str(err)}")
+        return total_count
+
+    @staticmethod
+    def __get_pubminutes(pubdate: str) -> float:
+        """计算站点发布时间距当前时间的分钟数"""
+        if not pubdate:
+            return 0
+        try:
+            publish_time = datetime.strptime(pubdate.replace("T", " ").replace("Z", ""), "%Y-%m-%d %H:%M:%S")
+            return (datetime.now() - publish_time).total_seconds() / 60
+        except (TypeError, ValueError) as err:
+            logger.error(f"解析发布时间 {pubdate} 失败：{str(err)}")
+            return 0
+
+    def __filter_torrents_by_tag(self, torrents: List[Any], exclude_tag: Optional[str]) -> List[Any]:
+        """过滤包含任一删除排除标签的种子"""
+        if not exclude_tag:
+            return torrents
+        excluded_tags = {item.strip() for item in exclude_tag.split(",") if item.strip()}
+        return [
+            torrent for torrent in torrents
+            if not excluded_tags.intersection(self.__get_label(torrent))
+        ]
+
+    def __get_subscribe_titles(self) -> Set[str]:
+        """识别并缓存当前订阅可用于排除匹配的标题集合"""
+        task = self._get_task_config()
+        if not task or not task.except_subscribe:
+            return set()
+        subscribes = SubscribeOper().list() or []
+        for subscribe in subscribes:
+            cache_key = f"{subscribe.id}_{subscribe.name}"
+            if cache_key in self._subscribe_infos:
+                continue
+            titles = [subscribe.name]
+            try:
+                meta = MetaInfo(subscribe.name)
+                meta.year = subscribe.year
+                meta.begin_season = subscribe.season or None
+                meta.type = MediaType(subscribe.type)
+                mediainfo: MediaInfo = self.chain.recognize_media(
+                    meta=meta,
+                    mtype=meta.type,
+                    media_source=subscribe.media_source,
+                    media_id=subscribe.media_id,
+                    cache=True,
+                )
+                if mediainfo:
+                    titles.extend(mediainfo.names)
+            except Exception as err:
+                logger.error(f"识别订阅 {subscribe.name} 失败：{str(err)}")
+            self._subscribe_infos[cache_key] = [item.strip() for item in titles if item and item.strip()]
+        current_keys = {f"{subscribe.id}_{subscribe.name}" for subscribe in subscribes}
+        for cache_key in set(self._subscribe_infos) - current_keys:
+            self._subscribe_infos.pop(cache_key, None)
+        return {title for titles in self._subscribe_infos.values() for title in titles}
+
+    @staticmethod
+    def __filter_torrents_contains_subscribe(
+        torrents: List[TorrentInfo],
+        subscribe_titles: Set[str],
+    ) -> List[TorrentInfo]:
+        """排除标题或描述命中任一订阅名称的候选种子"""
+        if not subscribe_titles:
+            return torrents
+        included: List[TorrentInfo] = []
+        for torrent in torrents:
+            title = torrent.title or ""
+            description = torrent.description or ""
+            if any(item in title or item in description for item in subscribe_titles):
+                logger.info(f"命中订阅内容，排除种子：{title}|{description}")
+                continue
+            included.append(torrent)
+        return included
+
+    @staticmethod
+    def __bytes_to_gb(size_in_bytes: float) -> float:
+        """把字节数转换为 GB"""
+        return float(size_in_bytes or 0) / 1024 ** 3
+
+    @staticmethod
+    def __calculate_seeding_torrents_size(torrent_tasks: Dict[str, dict]) -> float:
+        """计算未删除托管种子的总做种体积"""
+        return sum(
+            item.get("size", 0) or 0
+            for item in torrent_tasks.values()
+            if not item.get("deleted")
+        )
+
+    def __auto_archive_tasks(self, torrent_tasks: Dict[str, dict]) -> None:
+        """按当前任务保留天数归档已删除种子记录"""
+        task = self._get_task_config()
+        if not task or not task.auto_archive_days or task.auto_archive_days <= 0:
+            return
+        archived_tasks: Dict[str, dict] = self._current_task_data("archived", {})
+        threshold = float(task.auto_archive_days) * 86400
+        now_timestamp = time.time()
+        archive_hashes = []
+        for torrent_hash, item in torrent_tasks.items():
+            if not item.get("deleted"):
+                continue
+            deleted_time = item.get("deleted_time")
+            if deleted_time is None or (
+                isinstance(deleted_time, (int, float))
+                and now_timestamp - deleted_time > threshold
+            ):
+                archive_hashes.append(torrent_hash)
+        for torrent_hash in archive_hashes:
+            archived_tasks[torrent_hash] = torrent_tasks.pop(torrent_hash)
+        self._save_current_task_data("archived", archived_tasks)
+
+    def _recalculate_statistics(self, task_id: str) -> Dict[str, int]:
+        """从当前和归档记录重新计算单任务统计"""
+        torrents = self._get_task_data(task_id, "torrents") or {}
+        archived = self._get_task_data(task_id, "archived") or {}
+        combined = {**archived, **torrents}
+        statistic = {
+            "count": len(combined),
+            "deleted": sum(1 for item in combined.values() if item.get("deleted")),
+            "uploaded": sum(item.get("uploaded", 0) or 0 for item in combined.values()),
+            "downloaded": sum(item.get("downloaded", 0) or 0 for item in combined.values()),
+            "unarchived": sum(1 for item in torrents.values() if item.get("deleted")),
+            "active": sum(1 for item in torrents.values() if not item.get("deleted")),
+            "active_uploaded": sum(
+                item.get("uploaded", 0) or 0 for item in torrents.values() if not item.get("deleted")
+            ),
+            "active_downloaded": sum(
+                item.get("downloaded", 0) or 0 for item in torrents.values() if not item.get("deleted")
+            ),
+        }
+        self._save_task_data(task_id, "statistic", statistic)
+        return statistic
+
+    def _get_statistic_info(self, task_id: str) -> Dict[str, int]:
+        """读取单任务统计并为历史空数据补齐字段"""
+        defaults = {
+            "count": 0,
+            "deleted": 0,
+            "uploaded": 0,
+            "downloaded": 0,
+            "unarchived": 0,
+            "active": 0,
+            "active_uploaded": 0,
+            "active_downloaded": 0,
+        }
+        statistic = self._get_task_data(task_id, "statistic") or {}
+        return {**defaults, **statistic}
+
+    def _get_task_downloading_count(self, task: BrushTaskConfig) -> int:
+        """实时读取下载器中带该任务标签的“正在下载”种子数（不含做种）。"""
+        if not task or not task.downloader:
+            return 0
+        try:
+            service = DownloaderHelper().get_service(name=task.downloader)
+            if not service or not service.instance:
+                return 0
+            torrents = service.instance.get_downloading_torrents(tags=task.brush_tag)
+            return len(torrents or [])
+        except Exception as err:
+            logger.warning(f"获取任务 [{task.name}] 正在下载数失败：{err}")
+            return 0
+
+    @staticmethod
+    def _is_valid_time_range(time_range: Optional[str]) -> bool:
+        """校验 HH:MM-HH:MM 格式的每日时间段"""
+        if not time_range or not re.fullmatch(r"\d{2}:\d{2}-\d{2}:\d{2}", time_range):
+            return False
+        try:
+            start, end = time_range.split("-", 1)
+            datetime.strptime(start, "%H:%M")
+            datetime.strptime(end, "%H:%M")
+            return True
+        except ValueError:
+            return False
+
+    def _is_current_time_in_range(self, task: Optional[BrushTaskConfig] = None) -> bool:
+        """判断当前时间是否处于任务允许的每日开启区间"""
+        task = task or self._get_task_config()
+        if not task or not self._is_valid_time_range(task.active_time_range):
+            return True
+        start_text, end_text = task.active_time_range.split("-", 1)
+        start_time = datetime.strptime(start_text, "%H:%M").time()
+        end_time = datetime.strptime(end_text, "%H:%M").time()
+        current_time = datetime.now().time()
+        if start_time <= end_time:
+            return start_time <= current_time <= end_time
+        return current_time >= start_time or current_time <= end_time
+
+    @staticmethod
+    def __get_site_by_torrent(torrent: Any) -> Tuple[int, str]:
+        """根据 Tracker 或磁力链接识别种子所属站点"""
+        trackers: List[str] = []
+        last_domain = "未知"
+        tracker_url = torrent.get("tracker") if isinstance(torrent, dict) else None
+        if not tracker_url:
+            tracker_list = getattr(torrent, "tracker_list", None)
+            tracker_url = tracker_list[0] if tracker_list else None
+        if tracker_url:
+            trackers.append(tracker_url)
+        magnet_link = torrent.get("magnet_uri") if isinstance(torrent, dict) else getattr(torrent, "magnet_link", None)
+        if magnet_link:
+            trackers.extend(unquote(item) for item in parse_qs(urlparse(magnet_link).query).get("tr", []))
+        tracker_mappings = {
+            "chdbits.xyz": "ptchdbits.co",
+            "agsvpt.trackers.work": "agsvpt.com",
+            "tracker.cinefiles.info": "audiences.me",
+        }
+        for tracker in trackers:
+            if not tracker:
+                continue
+            domain = next(
+                (mapped for keyword, mapped in tracker_mappings.items() if keyword in tracker),
+                StringUtils.get_url_domain(tracker),
+            )
+            last_domain = domain or last_domain
+            site = SitesHelper().get_indexer(domain)
+            if site:
+                return site.get("id"), site.get("name")
+        return 0, last_domain
+
+    def _log_and_notify_error(self, message: str) -> None:
+        """记录错误并写入系统消息中心"""
+        logger.error(message)
+        self.systemmessage.put(message, title="站点刷流")
+
+    def __send_delete_message(self, torrent_task: dict, reason: str) -> None:
+        """发送包含任务、站点、种子和原因的删种通知"""
+        task = self._get_task_config()
+        if not task or not task.notify:
+            return
+        text = (
+            f"任务：{task.name}\n"
+            f"站点：{torrent_task.get('site_name') or '未知'}\n"
+            f"标题：{torrent_task.get('title') or '未知'}\n"
+            f"原因：{reason}"
+        )
+        self.post_message(mtype=NotificationType.SiteMessage, title="【刷流任务种子删除】", text=text)
+
+    @staticmethod
+    def __build_add_message_text(torrent: Union[TorrentInfo, dict], task_name: str) -> str:
+        """兼容候选对象和任务字典构建新增通知文本"""
+        def read_value(key: str, default: Any = None) -> Any:
+            """统一读取候选对象或字典字段"""
+            return torrent.get(key, default) if isinstance(torrent, dict) else getattr(torrent, key, default)
+
+        lines = [f"任务：{task_name}"]
+        labels = {
+            "site_name": "站点",
+            "title": "标题",
+            "description": "内容",
+            "size": "大小",
+            "pubdate": "发布时间",
+            "seeders": "做种数",
+            "volume_factor": "促销",
+            "hit_and_run": "Hit&Run",
+        }
+        for key, label in labels.items():
+            value = read_value(key)
+            if key == "size" and value:
+                value = StringUtils.str_filesize(value)
+            if value not in (None, "", False):
+                lines.append(f"{label}：{'是' if key == 'hit_and_run' else value}")
+        return "\n".join(lines)
+
+    def __send_add_message(self, torrent: Union[TorrentInfo, dict]) -> None:
+        """发送当前任务新增刷流种子的通知"""
+        task = self._get_task_config()
+        if not task or not task.notify:
+            return
+        self.post_message(
+            mtype=NotificationType.SiteMessage,
+            title="【刷流任务种子下载】",
+            text=self.__build_add_message_text(torrent, task.name),
+        )
+
+    def __send_message(self, title: str, text: str) -> None:
+        """按当前任务通知开关发送通用站点消息"""
+        task = self._get_task_config()
+        if task and task.notify:
+            self.post_message(mtype=NotificationType.SiteMessage, title=title, text=text)
+
+    def __log_and_send_torrent_task_update_message(
+        self,
+        title: str,
+        status: str,
+        reason: str,
+        torrent_tasks: List[dict],
+    ) -> None:
+        """记录并汇总发送标签同步导致的任务状态变更"""
+        if not torrent_tasks:
+            return
+        task = self._get_task_config()
+        first_title = torrent_tasks[0].get("title") or "未知种子"
+        text = (
+            f"任务：{task.name if task else '未知'}\n"
+            f"内容：{first_title} 等 {len(torrent_tasks)} 个种子已{status}\n"
+            f"原因：{reason}"
+        )
+        logger.info(f"{title}，{text}")
+        self.__send_message(title, text)
