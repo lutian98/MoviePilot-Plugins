@@ -1,5 +1,6 @@
 <script setup>
 import BrushFlowWorkbench from './BrushFlowWorkbench.vue'
+import UploadLedger from './UploadLedger.vue'
 
 defineProps({
   api: { type: Object, default: () => ({}) },
@@ -11,5 +12,6 @@ defineEmits(['action'])
 </script>
 
 <template>
-  <BrushFlowWorkbench :api="api" :plugin-id="pluginId" @action="$emit('action')" />
+  <UploadLedger v-if="navKey === 'ledger'" :api="api" :plugin-id="pluginId" />
+  <BrushFlowWorkbench v-else :api="api" :plugin-id="pluginId" @action="$emit('action')" />
 </template>
