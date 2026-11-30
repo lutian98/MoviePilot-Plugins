@@ -6,7 +6,7 @@
 把本地文件直接上传到 115 固定目录，并按 TMDB 名称重命名（MP 风格）。
 
 - 不上传剧集、不收蓝光原盘（BDMV/m2ts/ISO）
-- 只收 1080p / 2160p
+- 只收 720p / 1080p / 2160p（480p 及以下拒）
 - 排除 5.1 声道（只排 5.1，7.1/Atmos 等放行）
 - 上传由 CD2 服务端完成（读取 /Unraid 本地文件 → /115），不经过本插件搬运
 - dry_run 默认开启，只出清单不复制
@@ -57,7 +57,19 @@ MARKER_TOKENS = {
 AUX_TOKENS = {"sample", "samples", "trailer", "trailers", "featurette",
               "featurettes", "extra", "extras", "bonus", "teaser", "teasers",
               "花絮", "预告", "样片"}
-RES_TOKENS = {"2160p", "1080p", "720p", "480p", "4k"}
+RES_TOKENS = {"2160p", "1080p", "1080i", "720p", "480p", "4k"}
+RES_OK_RE = re.compile(r"(?i)(?<![0-9])(?:720p|1080p|1080i|2160p)(?![0-9])")
+RES_LOW_RE = re.compile(r"(?i)(?<![0-9])(?:480p|576p|360p|240p)(?![0-9])")
+
+
+def _resolution_ok(name: str) -> Tuple[bool, str]:
+    """方案 A：收 720p/1080p/1080i/2160p，拒 480p 及以下和未识别分辨率。"""
+    text = name or ""
+    if RES_LOW_RE.search(text):
+        return False, "分辨率过低（低于 720p）"
+    if RES_OK_RE.search(text):
+        return True, ""
+    return False, "未识别分辨率（仅收 720p/1080p/2160p）"
 STRIP_TITLE_TOKENS = {"usa", "cc", "2in1", "hybrid", "remastered", "uncut", "imax",
                       "dubbed", "subbed", "dual", "multi", "2audios", "hc"}
 EP_TOKEN_RE = re.compile(r"(?i)^s(\d{2,3})(e\d{1,3})?$")
@@ -252,7 +264,7 @@ class UploadEngine:
         for t in toks:
             lt = t.lower()
             if lt in RES_TOKENS:
-                res = "2160p" if lt == "4k" else lt
+                res = "2160p" if lt == "4k" else ("1080p" if lt == "1080i" else lt)
                 break
         years = [int(t) for t in toks if re.fullmatch(r"(?:19|20)\d{2}", t)]
         year = years[-1] if years else None
@@ -800,8 +812,9 @@ class UploadEngine:
             return False, "剧集（口径：不收剧集）"
         if "/bdmv/" in nl or nl.endswith(".m2ts") or nl.endswith(".iso") or "bdmv" in nl:
             return False, "蓝光原盘（口径：不收）"
-        if not re.search(r"(?i)(1080p|2160p)", name):
-            return False, "非 1080p/2160p"
+        res_ok, res_reason = _resolution_ok(name)
+        if not res_ok:
+            return False, res_reason
         if AUDIO_BAD.search(name):
             return False, "TrueHD/DTS 音轨（播放兼容性口径：排除）"
         if size_mb < self._min_size_mb:
@@ -1285,8 +1298,9 @@ class UploadEngine:
             return False, "蓝光原盘"
         if AUDIO_BAD.search(text):
             return False, "TrueHD/DTS 音轨"
-        if not re.search(r"(?i)(1080p|2160p)", title or ""):
-            return False, "非 1080p/2160p"
+        res_ok, res_reason = _resolution_ok(title or "")
+        if not res_ok:
+            return False, res_reason
         try:
             if int(size or 0) / 1024 / 1024 < self._min_size_mb:
                 return False, f"文件过小 {int(size or 0)/1024/1024:.0f}MB"
