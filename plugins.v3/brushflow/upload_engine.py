@@ -1247,6 +1247,18 @@ class UploadEngine:
                "year": year, "tmdb": tmdb.get("id"), "src": src, "dst_dir": dst_dir,
                "orig_name": os.path.basename(video["name"]), "target_name": fname,
                "size": video["size"], "audio": audio_reason, "ts": time.time()}
+        # 同片同目标已有另一个版本在复制/已完成时，直接记重复版本，避免并发 CopyFile 产生两个文件。
+        for other_hash, other in (state or {}).items():
+            if other_hash == h or not isinstance(other, dict):
+                continue
+            if (other.get("dst_dir") == dst_dir and other.get("target_name") == fname
+                    and other.get("status") in ("copying", "planned", "done")):
+                state[h] = {"status": "review", "name": name,
+                            "reason": f"重复版本（同片已有 {other_hash[:8]} 在{other.get('status')}）",
+                            "meta": meta, "tmdb": tmdb.get("id"), "ts": time.time()}
+                logger.info(f"刷流直传：REJECT {name} → 重复版本（同片已有任务）")
+                self.save_data("state_v2", state)
+                return
         if self._dry_run:
             logger.info(f"刷流直传：PLAN {src} → {dst_dir}/{fname}")
             state[h] = rec
@@ -1262,7 +1274,10 @@ class UploadEngine:
         if found_t:
             fsize = self._size_of(found_t)
             if rec["size"] and fsize and int(rec["size"]) != fsize:
-                self._schedule_retry(state, h, name, f"目标已存在但大小不一致（{fsize} vs {int(rec['size'])}）")
+                state[h] = {"status": "review", "name": name,
+                            "reason": f"已有不同版本（目标 {fsize} 字节 vs 本次 {int(rec['size'])} 字节）",
+                            "meta": meta, "tmdb": tmdb.get("id"), "ts": time.time()}
+                logger.info(f"刷流直传：REJECT {name} → 已有不同版本（大小不一致）")
                 self.save_data("state_v2", state)
                 return
             rec["status"] = "done"
