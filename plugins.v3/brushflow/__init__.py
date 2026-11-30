@@ -224,7 +224,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.4.5"
+    plugin_version = "0.4.6"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brushflow_"
@@ -1375,6 +1375,7 @@ class BrushFlow(_PluginBase):
         if not task:
             return {}
         statistic = self._get_statistic_info(task_id)
+        statistic = {**statistic, "downloading": self._get_task_downloading_count(task)}
         torrents = self._get_task_data(task_id, "torrents") or {}
         history = self._get_task_data(task_id, "runs") or []
         runtime = dict(self._runtime.get(task_id, {}))
@@ -3390,6 +3391,20 @@ class BrushFlow(_PluginBase):
         }
         statistic = self._get_task_data(task_id, "statistic") or {}
         return {**defaults, **statistic}
+
+    def _get_task_downloading_count(self, task: BrushTaskConfig) -> int:
+        """实时读取下载器中带该任务标签的“正在下载”种子数（不含做种）。"""
+        if not task or not task.downloader:
+            return 0
+        try:
+            service = DownloaderHelper().get_service(name=task.downloader)
+            if not service or not service.instance:
+                return 0
+            torrents = service.instance.get_downloading_torrents(tags=task.brush_tag)
+            return len(torrents or [])
+        except Exception as err:
+            logger.warning(f"获取任务 [{task.name}] 正在下载数失败：{err}")
+            return 0
 
     @staticmethod
     def _is_valid_time_range(time_range: Optional[str]) -> bool:
