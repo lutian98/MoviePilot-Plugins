@@ -1269,9 +1269,14 @@ class UploadEngine:
             return
         existing = self._copy_task_of(src, dst_dir)
         if existing and existing.get("status") == "Completed":
-            # 目标文件已在上面确认不存在；旧的 Completed 任务不能再次阻塞重试。
-            logger.info("刷流直传：旧复制任务已完成但目标不存在，忽略并重新复制")
-            existing = None
+            # 用户口径：CD2 任务已完成即视为上传完成；目标文件可能被用户移动/清理，不自动补传。
+            rec["status"] = "done"
+            rec["finished"] = rec.get("finished") or time.time()
+            rec["reason"] = "已上传（CD2 任务已完成，目标文件可能已移动）"
+            state[h] = rec
+            logger.info(f"刷流直传：DONE {dst_dir}/{fname}（CD2 已完成，目标不存在也按完成记录）")
+            self.save_data("state_v2", state)
+            return
         if existing and existing.get("status") != "Failed":
             rec["copy_started"] = time.time()
             state[h] = rec
@@ -1329,16 +1334,6 @@ class UploadEngine:
             if status == "Failed":
                 return "error", f"复制任务失败: {task.get('errors') or '未知'}"
             if status == "Completed":
-                # CD2 任务显示完成但目标文件不在（被外部移动/删除/缓存异常）：
-                # 超过 10 分钟仍不存在则不再傻等，进入重试并重新复制。
-                try:
-                    from datetime import datetime
-                    end_text = str(task.get("endTime") or "").replace("Z", "+00:00")
-                    end_ts = datetime.fromisoformat(end_text).timestamp() if end_text else 0
-                except Exception:
-                    end_ts = 0
-                if end_ts and time.time() - end_ts > 600:
-                    return "error", "CD2 复制任务已完成但目标文件不存在（疑似被外部移动/删除）"
                 try:
                     up = int(task.get("uploadedBytes") or 0)
                     total = int(task.get("totalBytes") or 0)
@@ -1347,7 +1342,12 @@ class UploadEngine:
                     up = total = failed = 0
                 if failed or (total and up != total):
                     return "error", f"复制任务字节不一致（{up}/{total}，failed={failed}）"
-                return "copying", "复制任务已完成，等待目标文件出现"
+                # 用户口径：CD2 已完成即按完成记录；目标文件可能已被移动/清理，不补传。
+                rec["status"] = "done"
+                rec["finished"] = rec.get("finished") or time.time()
+                rec["reason"] = "已上传（CD2 任务已完成，目标文件可能已移动）"
+                logger.info(f"刷流直传：DONE {folder}/{target_name}（CD2 已完成，目标不存在也按完成记录）")
+                return "done", "已上传"
         return "copying", "复制中"
 
     # ---------- 预筛 / 删除保护（供 BrushFlow 宿主调用） ----------
