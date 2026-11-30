@@ -224,7 +224,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "刷流直传 115（一体版）"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一个插件完成。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.2.4"
+    plugin_version = "6.2.5"
     plugin_author = "jxxghp,InfinityPacer,Seed680,lutian98"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "brushflow_"
@@ -256,7 +256,6 @@ class BrushFlow(_PluginBase):
             self.save_data("upload_cfg", self._upload_cfg)
         self.save_data("prefilter_cfg", self._prefilter_cfg)
         self.save_data("random_cfg", self._random_cfg)
-        self._random_rejected: List[Any] = []
         self._task_context = threading.local()
         self._task_locks: Dict[str, threading.Lock] = {}
         self._brush_lock = threading.Lock()
@@ -1509,7 +1508,7 @@ class BrushFlow(_PluginBase):
             return
         all_torrent_tasks = self._load_all_torrent_tasks()
         subscribe_titles = self.__get_subscribe_titles()
-        self._random_rejected = []
+        random_rejected: List[Any] = []
         self.__brush_site_torrents(
             site=site,
             torrent_tasks=torrent_tasks,
@@ -1517,8 +1516,9 @@ class BrushFlow(_PluginBase):
             subscribe_titles=subscribe_titles,
             report=report,
             global_seeding_size=global_seeding_size,
+            random_rejected=random_rejected,
         )
-        self.__random_fallback(task, site, torrent_tasks, all_torrent_tasks, report)
+        self.__random_fallback(task, site, torrent_tasks, all_torrent_tasks, report, random_rejected)
         self._save_current_task_data("torrents", torrent_tasks)
         self._recalculate_statistics(task.id)
 
@@ -1593,7 +1593,7 @@ class BrushFlow(_PluginBase):
             if not pre_ok:
                 report["reason_counts"][f"直传预筛：{preason}"] += 1
                 if self._random_cfg.get("enabled", True):
-                    self._random_rejected.append(torrent)
+                    random_rejected.append(torrent)
                 continue
             hash_string = self.__download(torrent)
             if not hash_string:
@@ -1648,9 +1648,9 @@ class BrushFlow(_PluginBase):
 
     def __random_fallback(self, task: BrushTaskConfig, site: Any,
                           torrent_tasks: Dict[str, dict], all_torrent_tasks: Dict[str, dict],
-                          report: dict) -> None:
-        """一轮无符合项且下载器空闲时，从预筛拒绝池随机补 1 个。"""
-        if report.get("added_count") or not self._random_rejected:
+                          report: dict, random_rejected: List[Any]) -> None:
+        """一轮无符合项且下载器空闲时，从本轮预筛拒绝池随机补 1 个；池不跨轮。"""
+        if report.get("added_count") or not random_rejected:
             return
         if not self._random_cfg.get("enabled", True):
             return
@@ -1658,7 +1658,7 @@ class BrushFlow(_PluginBase):
         if not passed:
             report["reason_counts"][f"随机兜底跳过：{reason}"] += 1
             return
-        pool = [item for item in self._random_rejected if getattr(item, "enclosure", None)]
+        pool = [item for item in random_rejected if getattr(item, "enclosure", None)]
         if not pool:
             return
         random.shuffle(pool)
@@ -1674,7 +1674,6 @@ class BrushFlow(_PluginBase):
             )
             logger.info(f"刷流任务 [{task.name}] 随机兜底下载：{torrent.title}")
             break
-        self._random_rejected = []
 
     @staticmethod
     def _torrent_to_task_record(torrent: TorrentInfo, site: Any, task: BrushTaskConfig) -> dict:
