@@ -225,7 +225,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.8"
+    plugin_version = "0.5.9"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -253,6 +253,9 @@ class Brush2Pan(_PluginBase):
         self._upload_cfg = raw_config.get("upload") if isinstance(raw_config.get("upload"), dict) and raw_config.get("upload") else (data_upload if isinstance(data_upload, dict) else {})
         self._prefilter_cfg = raw_config.get("prefilter") if isinstance(raw_config.get("prefilter"), dict) else (data_prefilter if isinstance(data_prefilter, dict) else {"enabled": False})
         self._random_cfg = raw_config.get("random_fallback") if isinstance(raw_config.get("random_fallback"), dict) else (data_random if isinstance(data_random, dict) else {"enabled": False, "per_round": 1, "reserve_percent": 60})
+        data_disc = self.get_data("disc_cleanup_cfg") or {}
+        self._disc_cleanup_cfg = data_disc if isinstance(data_disc, dict) and data_disc else {"enabled": True, "interval_seconds": 60}
+        self.save_data("disc_cleanup_cfg", self._disc_cleanup_cfg)
         if self._upload_cfg:
             self.save_data("upload_cfg", self._upload_cfg)
         self.save_data("prefilter_cfg", self._prefilter_cfg)
@@ -581,6 +584,15 @@ class Brush2Pan(_PluginBase):
                 "func": upload_engine.scan,
                 "kwargs": {"seconds": 60},
             })
+        if self._disc_cleanup_cfg.get("enabled", True):
+            serv_seconds = max(30, int(self._disc_cleanup_cfg.get("interval_seconds") or 60))
+            services.append({
+                "id": "Brush2PanDiscCleanup",
+                "name": "下载中原盘清理",
+                "trigger": "interval",
+                "func": self.cleanup_disc_torrents,
+                "kwargs": {"seconds": serv_seconds},
+            })
         return services
 
     def stop_service(self) -> None:
@@ -630,6 +642,108 @@ class Brush2Pan(_PluginBase):
         self._save_config()
         self._refresh_scheduler()
         return schemas.Response(success=True, data=self._build_status_data())
+
+    # ---------- 下载中原盘清理 ----------
+    @staticmethod
+    def _looks_like_disc_files(files) -> Tuple[bool, str]:
+        """从 qB 文件列表浅判 BDMV/VIDEO_TS/ISO/M2TS 原盘结构。"""
+        for item in files or []:
+            path = str(item.get("name") or "").replace("\\", "/").lower()
+            parts = [part for part in path.split("/") if part]
+            for part in parts:
+                if part in {"bdmv", "video_ts", "certificate", "aacs"}:
+                    return True, f"目录 {part}"
+            if path.endswith((".m2ts", ".mpls", ".clpi", ".iso", ".bdmv")):
+                return True, f"文件 {path.rsplit('/', 1)[-1]}"
+        return False, ""
+
+    def cleanup_disc_torrents(self) -> None:
+        """下载中扫描刷流种子文件结构，命中原盘则停种并删除种子+本地文件。"""
+        if not self.get_state():
+            return
+        engine = getattr(self, "_upload_engine", None)
+        try:
+            protected = engine.protected_hashes() if engine else set()
+        except Exception:
+            protected = set()
+        task_tags = {task.brush_tag: task for task in self._task_configs.values() if task.enabled}
+        if not task_tags:
+            return
+        ctx = self._qb_http_context()
+        if not ctx:
+            return
+        session, base = ctx
+        deleted = 0
+        details = []
+        try:
+            resp = session.get(base + "/api/v2/torrents/info", params={"filter": "all"}, timeout=20)
+            resp.raise_for_status()
+            torrents = resp.json() or []
+            active_states = {"downloading", "stalledDL", "metaDL", "queuedDL", "forcedDL", "checkingDL", "allocating"}
+            default_save = str((self._upload_cfg or {}).get("save_path") or "")
+            for torrent in torrents:
+                state = str(torrent.get("state") or "")
+                if state not in active_states:
+                    continue
+                h = str(torrent.get("hash") or "")
+                if not h or h in protected:
+                    continue
+                tags = [item.strip() for item in str(torrent.get("tags") or "").split(",") if item.strip()]
+                task = next((task_tags[tag] for tag in tags if tag in task_tags), None)
+                if not task:
+                    continue
+                save_path = str(torrent.get("save_path") or "").rstrip("/")
+                allowed_save = str(task.save_path or default_save).rstrip("/")
+                if allowed_save and save_path and not (save_path == allowed_save or save_path.startswith(allowed_save + "/")):
+                    continue
+                try:
+                    fr = session.get(base + "/api/v2/torrents/files", params={"hash": h}, timeout=20)
+                    fr.raise_for_status()
+                    files = fr.json() or []
+                except Exception as err:  # noqa: BLE001
+                    logger.warning(f"刷流任务 [{task.name}] 读取种子文件列表失败 {torrent.get('name')}: {err}")
+                    continue
+                hit, hit_reason = self._looks_like_disc_files(files)
+                if not hit:
+                    continue
+                name = str(torrent.get("name") or "")
+                size = int(torrent.get("size") or 0)
+                logger.warning(f"刷流任务 [{task.name}] 下载中原盘命中：{name} | {hit_reason} | {size} 字节")
+                # qB v5 用 stop；旧版 pause 兜底。
+                try:
+                    sr = session.post(base + "/api/v2/torrents/stop", data={"hashes": h}, timeout=20)
+                    if sr.status_code == 404:
+                        session.post(base + "/api/v2/torrents/pause", data={"hashes": h}, timeout=20)
+                except Exception as err:  # noqa: BLE001
+                    logger.warning(f"刷流任务 [{task.name}] 停止原盘种子失败 {name}: {err}")
+                try:
+                    dr = session.post(base + "/api/v2/torrents/delete",
+                                     data={"hashes": h, "deleteFiles": "true"}, timeout=30)
+                    dr.raise_for_status()
+                except Exception as err:  # noqa: BLE001
+                    logger.error(f"刷流任务 [{task.name}] 删除原盘种子失败 {name}: {err}")
+                    continue
+                deleted += 1
+                details.append({"hash": h, "title": name, "reason": hit_reason, "size": size})
+                rows = self._get_task_data(task.id, "torrents") or {}
+                if h in rows:
+                    rows[h]["deleted"] = True
+                    rows[h]["deleted_time"] = time.time()
+                    self._save_task_data(task.id, "torrents", rows)
+                    self._recalculate_statistics(task.id)
+                report = self._new_run_report("disc_cleanup")
+                report.update({"success": True, "result": "completed", "deleted_count": 1,
+                               "deleted_titles": [name],
+                               "reason_counts": {"下载中原盘清理": 1}})
+                report["finished_at"] = self._now_iso()
+                self._append_run(task.id, report)
+                logger.info(f"刷流任务 [{task.name}] 已删除下载中原盘种子和本地文件：{name}")
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"下载中原盘清理扫描失败: {err}")
+        finally:
+            session.close()
+        if deleted:
+            logger.info(f"下载中原盘清理本轮完成：删除 {deleted} 个种子")
 
     # ---------- 115 上传期间 qB 上传让路 ----------
     QB_UPLOAD_THROTTLE_BPS = 1024  # 1 KiB/s，最大程度压低 qB 上传
