@@ -40,6 +40,10 @@ BAD_GENRE_IDS = {27: "恐怖", 53: "惊悚"}
 IMDB_DATASET_URL = "https://datasets.imdbws.com/title.basics.tsv.gz"
 IMDB_MAX_AGE_DAYS = 7
 AUDIO_BAD = re.compile(r"(?i)(truehd|dts)")
+DISC_TITLE_RE = re.compile(
+    r"(?i)(COMPLETE\.?BLURAY|REMUX|\.ISO|BDMV|VIDEO_TS|原盘|m2ts|DIY@|"
+    r"BD(?:25|50|66|100)|BLU-?RAY[ ._-]?AVC[ ._-]+(?:LPCM|DTS|TRUEHD))"
+)
 HARD_SUB_RE = re.compile(r"(?i)(硬字幕|硬sub|hardsub|内嵌中字|内嵌字幕)")
 CHS_CLUE_RE = re.compile(r"(?i)(中字|简中|繁中|中英|国配|国语|双语|中文)")
 RETRY_DELAYS = (300, 900, 3600)
@@ -1486,7 +1490,7 @@ class UploadEngine:
         if meta.get("is_tv"):
             return False, "剧集"
         text = f"{title or ''} {description or ''}"
-        if re.search(r"(?i)(COMPLETE\.?BLURAY|REMUX|\.ISO|BDMV|原盘|m2ts)", text):
+        if DISC_TITLE_RE.search(text):
             return False, "蓝光原盘"
         if AUDIO_BAD.search(text):
             return False, "TrueHD/DTS 音轨"
