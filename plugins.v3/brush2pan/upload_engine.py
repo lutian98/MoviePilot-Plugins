@@ -985,6 +985,11 @@ class UploadEngine:
             logger.warning("刷流直传：没有可用的 qbittorrent 下载器")
             return
         state: dict = self.get_data("state_v2") or {}
+        try:
+            self._host._sync_qb_upload_priority(any(
+                isinstance(rec, dict) and rec.get("status") == "copying" for rec in state.values()))
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"刷流直传：同步 QB 上传让路状态失败: {err}")
         self._migrate_policy(state)
         try:
             torrents = client.torrents_info()
@@ -1021,6 +1026,11 @@ class UploadEngine:
                     self._schedule_retry(state, h, getattr(t, "name", ""), f"处理异常: {e}")
                     self.save_data("state_v2", state)
         self.save_data("state_v2", state)
+        try:
+            self._host._sync_qb_upload_priority(any(
+                isinstance(rec, dict) and rec.get("status") == "copying" for rec in state.values()))
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"刷流直传：同步 QB 上传让路状态失败: {err}")
 
     def _site_description(self, h: str) -> str:
         """从 BrushFlow 任务记录里取站点种子描述（QB 本身通常不存 description）。"""
@@ -1345,6 +1355,10 @@ class UploadEngine:
         rec["copy_started"] = time.time()
         state[h] = rec
         self.save_data("state_v2", state)  # 先落盘，避免 CopyFile 后崩溃导致重复
+        try:
+            self._host._sync_qb_upload_priority(True)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"刷流直传：115 上传前 qB 让路失败: {err}")
         try:
             self._cd2_checked("CopyFile", {"theFilePaths": [src], "destPath": dst_dir,
                                            "conflictPolicy": "Rename"}, timeout=120)
