@@ -1317,6 +1317,20 @@ class UploadEngine:
             return
         if existing and existing.get("status") != "Failed":
             status = str(existing.get("status") or "")
+            target_path = f"{dst_dir}/{fname}"
+            upl = self._upload_file_status(target_path)
+            if upl:
+                upl_status, upl_err = upl
+                if upl_status in ("Transfer", "Inqueue", "Preprocessing", "WaitforPreprocessing", "Pause"):
+                    rec["copy_started"] = time.time()
+                    state[h] = rec
+                    logger.info(f"刷流直传：CD2 上传队列 {upl_status}，等待完成 {target_path}")
+                    self.save_data("state_v2", state)
+                    return
+                if upl_status in ("Error", "FatalError"):
+                    self._schedule_retry(state, h, name, f"CD2 上传队列错误: {upl_err or upl_status}")
+                    self.save_data("state_v2", state)
+                    return
             started = self._cd2_time_epoch(existing.get("startTime")) or float(rec.get("copy_started") or rec.get("ts") or 0)
             if status in ("Pending", "Scanning", "Scanned") and time.time() - started > COPY_TIMEOUT:
                 self._cancel_stuck_copy_task(rec)
@@ -1348,6 +1362,19 @@ class UploadEngine:
             return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
         except (TypeError, ValueError):
             return 0.0
+
+    def _upload_file_status(self, dest_path: str):
+        """查询 CD2 上传队列里目标文件的真实状态；copy task 的 Scanned 不等于卡死。"""
+        if not dest_path:
+            return None
+        try:
+            data = self._cd2("GetUploadFileList", {"getAll": True, "itemsPerPage": 200, "pageNumber": 1})
+        except Exception:
+            return None
+        for item in data.get("uploadFiles") or []:
+            if item.get("destPath") == dest_path or item.get("key") == dest_path:
+                return str(item.get("status") or item.get("statusEnum") or ""), str(item.get("errorMessage") or "")
+        return None
 
     def _cancel_stuck_copy_task(self, rec: dict) -> None:
         """取消并移除卡住的 CD2 复制任务，下一轮重新创建 CopyFile。"""
@@ -1420,6 +1447,14 @@ class UploadEngine:
             # CD2 的 Pending/Scanning/Scanned 可能永久卡住；超时后取消旧任务，
             # 由外层重试重新创建 CopyFile，避免一直复用同一张卡住的任务。
             if status in ("Pending", "Scanning", "Scanned"):
+                target_path = f"{folder}/{target_name}"
+                upl = self._upload_file_status(target_path)
+                if upl:
+                    upl_status, upl_err = upl
+                    if upl_status in ("Transfer", "Inqueue", "Preprocessing", "WaitforPreprocessing", "Pause"):
+                        return "copying", f"CD2 上传队列 {upl_status}，等待完成"
+                    if upl_status in ("Error", "FatalError"):
+                        return "error", f"CD2 上传队列错误: {upl_err or upl_status}"
                 started = self._cd2_time_epoch(task.get("startTime")) or float(rec.get("copy_started") or rec.get("ts") or 0)
                 if time.time() - started > COPY_TIMEOUT:
                     self._cancel_stuck_copy_task(rec)
