@@ -38,7 +38,7 @@
     "name": "刷流直传 115",
     "description": "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件；本插件自有版本线。",
     "labels": "站点,刷流,115,文件整理",
-    "version": "0.5.5",
+    "version": "0.5.6",
     "icon": "brush2pan.png",
     "author": "lutian98",
     "level": 2,
@@ -50,7 +50,8 @@
       "v0.5.2": "修复 SettingsPayload 继承/字段，Brush2Pan 可正常加载。",
       "v0.5.3": "运行期设置从持久化数据刷新，修复多 worker 下 API 关闭随机兜底后调度仍用旧配置的问题。",
       "v0.5.4": "修复：TMDB 不再用同年份无标题相似度结果兜底（防 School-Live 误配 Özcan）；CD2 Pending/Scanning/Scanned 超过 2 小时取消重建；done/review 台账不再被 since/prune 清理。",
-      "v0.5.5": "修复已存在 CD2 任务分支：Pending/Scanning/Scanned 用任务 startTime 判断超时，取消并移除旧任务后重建。"
+      "v0.5.5": "修复已存在 CD2 任务分支：Pending/Scanning/Scanned 用任务 startTime 判断超时，取消并移除旧任务后重建。",
+      "v0.5.6": "修复：CD2 copy task Scanned 但上传队列仍 Inqueue/Transfer 时不得判超时；先查上传队列状态，仅在无队列记录或 Error 时取消重建。"
     }
   }
 }
