@@ -88,7 +88,7 @@ SERIES_TITLE_RE = re.compile(
     r"\bJade\b|\bCOMPLETE\b|真人秀|纪录片栏目)"
 )
 SPORT_TITLE_RE = re.compile(
-    r"(?i)(?:\bNFL\b|\bNBA\b|\bNHL\b|\bMLB\b|\bUFC\b|\bATP\b|\bWTA\b|"
+    r"(?i)(?:^\s*20\d{6}\b|\bNFL\b|\bNBA\b|\bNHL\b|\bMLB\b|\bUFC\b|\bATP\b|\bWTA\b|"
     r"Serie\s*A|Premier\s*League|\bF[12]\b|Formula[ ._-]?[12]|Grand\s*Prix|Matchday)"
 )
 EP_FILE_RE = re.compile(r"(?i)(?<![a-z0-9])(?:ep?|e)[ ._-]?(\d{1,4})(?![0-9])")
