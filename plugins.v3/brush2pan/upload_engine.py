@@ -864,6 +864,8 @@ class UploadEngine:
         host = conf.get("host") or ""
         if not host:
             return None
+        self._qb_conn = {"host": host.rstrip("/"), "username": conf.get("username") or "",
+                         "password": conf.get("password") or ""}
         try:
             import qbittorrentapi
             return qbittorrentapi.Client(host=host, username=conf.get("username"),
