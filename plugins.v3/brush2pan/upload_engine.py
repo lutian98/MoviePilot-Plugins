@@ -556,6 +556,7 @@ class UploadEngine:
         return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", (x or "").lower())
 
     def _tmdb_search_one(self, title: str, year: Optional[int], is_tv: bool) -> Optional[dict]:
+        """严格 TMDB 匹配：只接受标题精确匹配（原名/译名）+ 年份一致，宁缺毋滥。"""
         self._tmdb_transient = False
         path = "search/tv" if is_tv else "search/movie"
         params = {"api_key": self._tmdb_key, "query": title, "language": "zh-CN"}
@@ -573,44 +574,37 @@ class UploadEngine:
                                  timeout=20, proxies=self._proxies())
                 results = r.json().get("results") or []
             want = self._norm_title(title)
-            best = None      # (score, item)
+            candidates = []
             for item in results:
                 name = item.get("title") or item.get("name") or ""
                 orig = item.get("original_title") or item.get("original_name") or ""
                 date = item.get("release_date") or item.get("first_air_date") or ""
                 ry = int(date[:4]) if date[:4].isdigit() else None
-                score = 0
-                if want and (self._norm_title(name) == want or (orig and self._norm_title(orig) == want)):
-                    score = 10
-                else:
-                    # 模糊：包含关系（副标题/长标题）或英文词元重叠
-                    for cand in (name, orig):
-                        cn = self._norm_title(cand)
-                        if not cn or not want:
-                            continue
-                        if len(want) >= 6 and (want in cn or cn in want):
-                            ratio = min(len(want), len(cn)) / max(len(want), len(cn))
-                            if ratio >= 0.5:
-                                score = max(score, 6)
-                                break
-                    if score == 0:
-                        qt = set(re.findall(r"[a-z0-9]+", (title or "").lower()))
-                        nt = set(re.findall(r"[a-z0-9]+", (name + " " + orig).lower()))
-                        if qt and nt:
-                            j = len(qt & nt) / len(qt | nt)
-                            if j >= 0.7:
-                                score = 5
+                exact = bool(want and (self._norm_title(name) == want or (orig and self._norm_title(orig) == want)))
+                if not exact:
+                    continue
+                score = 10
                 if year and ry == year:
                     score += 5
                 elif year and ry and abs(ry - year) <= 1:
                     score += 2
-                if score >= 6 and (best is None or score > best[0]):
-                    best = (score, item)
-            if best:
-                return best[1]
-            # 不再接受“同年份但标题不相似”的兜底，避免把 School-Live 误配成 Özcan。
-            logger.info(f"刷流直传：TMDB 标题未匹配 query={title!r} year={year}")
-            return None
+                candidates.append((score, item))
+            if not candidates:
+                logger.info(f"刷流直传：TMDB 标题未精确匹配 query={title!r} year={year}")
+                return None
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            best_score = candidates[0][0]
+            required = 15 if year else 10
+            if best_score < required:
+                logger.info(f"刷流直传：TMDB 匹配年份不一致 query={title!r} year={year} score={best_score}")
+                return None
+            same_score = [item for score, item in candidates if score == best_score]
+            if len(same_score) > 1:
+                ids = {item.get("id") for item in same_score}
+                if len(ids) > 1:
+                    logger.warning(f"刷流直传：TMDB 匹配不唯一 query={title!r} year={year} ids={sorted(ids)}")
+                    return None
+            return candidates[0][1]
         except Exception as e:  # noqa: BLE001
             self._tmdb_transient = True
             logger.warning(f"刷流直传：TMDB 查询失败 {title}: {e}")
