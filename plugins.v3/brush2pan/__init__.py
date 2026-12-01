@@ -2,6 +2,7 @@ import base64
 import copy
 import hashlib
 import json
+import os
 import random
 import requests
 import re
@@ -43,7 +44,15 @@ from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
 
 from .models import Brush2PanSettingsPayload, BrushTaskPayload, BrushTaskStatePayload
-from .upload_engine import UploadEngine
+from .upload_engine import (
+    UploadEngine,
+    SERIES_TITLE_RE,
+    SPORT_TITLE_RE,
+    EP_FILE_RE,
+    CN_EP_FILE_RE,
+    NUM_PREFIX_RE,
+    SEASON_PATH_RE,
+)
 
 
 TASK_CONFIG_FIELDS = (
@@ -225,7 +234,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.10"
+    plugin_version = "0.5.11"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -254,7 +263,9 @@ class Brush2Pan(_PluginBase):
         self._prefilter_cfg = raw_config.get("prefilter") if isinstance(raw_config.get("prefilter"), dict) else (data_prefilter if isinstance(data_prefilter, dict) else {"enabled": False})
         self._random_cfg = raw_config.get("random_fallback") if isinstance(raw_config.get("random_fallback"), dict) else (data_random if isinstance(data_random, dict) else {"enabled": False, "per_round": 1, "reserve_percent": 60})
         data_disc = self.get_data("disc_cleanup_cfg") or {}
-        self._disc_cleanup_cfg = data_disc if isinstance(data_disc, dict) and data_disc else {"enabled": True, "interval_seconds": 60}
+        self._disc_cleanup_cfg = data_disc if isinstance(data_disc, dict) and data_disc else {"enabled": True, "interval_seconds": 10}
+        if self._disc_cleanup_cfg.get("interval_seconds") in (None, 60):
+            self._disc_cleanup_cfg["interval_seconds"] = 10
         self.save_data("disc_cleanup_cfg", self._disc_cleanup_cfg)
         if self._upload_cfg:
             self.save_data("upload_cfg", self._upload_cfg)
@@ -585,10 +596,10 @@ class Brush2Pan(_PluginBase):
                 "kwargs": {"seconds": 60},
             })
         if self._disc_cleanup_cfg.get("enabled", True):
-            serv_seconds = max(30, int(self._disc_cleanup_cfg.get("interval_seconds") or 60))
+            serv_seconds = max(10, int(self._disc_cleanup_cfg.get("interval_seconds") or 10))
             services.append({
                 "id": "Brush2PanDiscCleanup",
-                "name": "下载中原盘清理",
+                "name": "下载中内容清理",
                 "trigger": "interval",
                 "func": self.cleanup_disc_torrents,
                 "kwargs": {"seconds": serv_seconds},
@@ -657,8 +668,40 @@ class Brush2Pan(_PluginBase):
                 return True, f"文件 {path.rsplit('/', 1)[-1]}"
         return False, ""
 
+    @staticmethod
+    def _looks_like_series_files(name: str, files) -> Tuple[bool, str]:
+        """从 qB 文件列表识别高置信剧集/体育合集：多集、EP、季目录、编号多文件。"""
+        video_exts = {".mkv", ".mp4", ".ts", ".m2ts", ".avi", ".wmv", ".mov", ".flv", ".webm"}
+        videos = []
+        for item in files or []:
+            path = str(item.get("name") or "").replace("\\", "/")
+            base = path.rsplit("/", 1)[-1]
+            if os.path.splitext(base)[1].lower() not in video_exts:
+                continue
+            low = base.lower()
+            if "sample" in low or "trailer" in low:
+                continue
+            videos.append((path, base))
+        if len(videos) < 2:
+            return False, ""
+        title_hit = SERIES_TITLE_RE.search(name or "") or SPORT_TITLE_RE.search(name or "")
+        if title_hit:
+            return True, "标题命中剧集/体育"
+        bases = [base for _, base in videos]
+        ep_hits = sum(1 for base in bases if EP_FILE_RE.search(base))
+        if ep_hits >= 2:
+            return True, f"多集文件（EP×{ep_hits}）"
+        cn_hits = sum(1 for base in bases if CN_EP_FILE_RE.search(base))
+        if cn_hits >= 2:
+            return True, f"多集文件（中文编号×{cn_hits}）"
+        if any(SEASON_PATH_RE.search(path) for path, _ in videos):
+            return True, "季目录结构"
+        if len(videos) >= 3 and all(NUM_PREFIX_RE.match(base) for base in bases):
+            return True, f"多文件编号（{len(videos)} 个）"
+        return False, ""
+
     def cleanup_disc_torrents(self) -> None:
-        """下载中扫描刷流种子文件结构，命中原盘则停种并删除种子+本地文件。"""
+        """扫描刷流种子文件结构，命中高置信原盘/剧集/体育合集则停种并删除种子+本地文件。"""
         if not self.get_state():
             return
         engine = getattr(self, "_upload_engine", None)
@@ -674,7 +717,6 @@ class Brush2Pan(_PluginBase):
             return
         session, base = ctx
         deleted = 0
-        details = []
         try:
             resp = session.get(base + "/api/v2/torrents/info", params={"filter": "all"}, timeout=20)
             resp.raise_for_status()
@@ -683,8 +725,6 @@ class Brush2Pan(_PluginBase):
             default_save = str((self._upload_cfg or {}).get("save_path") or "")
             for torrent in torrents:
                 state = str(torrent.get("state") or "")
-                if state not in active_states:
-                    continue
                 h = str(torrent.get("hash") or "")
                 if not h or h in protected:
                     continue
@@ -692,58 +732,64 @@ class Brush2Pan(_PluginBase):
                 task = next((task_tags[tag] for tag in tags if tag in task_tags), None)
                 if not task:
                     continue
+                name = str(torrent.get("name") or "")
+                # 标题强特征：即使已经下载完/在做种，也清掉，避免继续占用磁盘。
+                title_hit = bool(SERIES_TITLE_RE.search(name) or SPORT_TITLE_RE.search(name))
                 save_path = str(torrent.get("save_path") or "").rstrip("/")
                 allowed_save = str(task.save_path or default_save).rstrip("/")
                 if allowed_save and save_path and not (save_path == allowed_save or save_path.startswith(allowed_save + "/")):
                     continue
-                try:
-                    fr = session.get(base + "/api/v2/torrents/files", params={"hash": h}, timeout=20)
-                    fr.raise_for_status()
-                    files = fr.json() or []
-                except Exception as err:  # noqa: BLE001
-                    logger.warning(f"刷流任务 [{task.name}] 读取种子文件列表失败 {torrent.get('name')}: {err}")
-                    continue
-                hit, hit_reason = self._looks_like_disc_files(files)
+                if title_hit:
+                    hit, hit_reason = True, "标题命中剧集/体育"
+                else:
+                    try:
+                        fr = session.get(base + "/api/v2/torrents/files", params={"hash": h}, timeout=20)
+                        fr.raise_for_status()
+                        files = fr.json() or []
+                    except Exception as err:  # noqa: BLE001
+                        logger.warning(f"刷流任务 [{task.name}] 读取种子文件列表失败 {name}: {err}")
+                        continue
+                    hit, hit_reason = self._looks_like_disc_files(files)
+                    if not hit:
+                        hit, hit_reason = self._looks_like_series_files(name, files)
                 if not hit:
                     continue
-                name = str(torrent.get("name") or "")
                 size = int(torrent.get("size") or 0)
-                logger.warning(f"刷流任务 [{task.name}] 下载中原盘命中：{name} | {hit_reason} | {size} 字节")
+                logger.warning(f"刷流任务 [{task.name}] 下载中内容命中：{name} | {hit_reason} | {size} 字节")
                 # qB v5 用 stop；旧版 pause 兜底。
                 try:
                     sr = session.post(base + "/api/v2/torrents/stop", data={"hashes": h}, timeout=20)
                     if sr.status_code == 404:
                         session.post(base + "/api/v2/torrents/pause", data={"hashes": h}, timeout=20)
                 except Exception as err:  # noqa: BLE001
-                    logger.warning(f"刷流任务 [{task.name}] 停止原盘种子失败 {name}: {err}")
+                    logger.warning(f"刷流任务 [{task.name}] 停止内容种子失败 {name}: {err}")
                 try:
                     dr = session.post(base + "/api/v2/torrents/delete",
                                      data={"hashes": h, "deleteFiles": "true"}, timeout=30)
                     dr.raise_for_status()
                 except Exception as err:  # noqa: BLE001
-                    logger.error(f"刷流任务 [{task.name}] 删除原盘种子失败 {name}: {err}")
+                    logger.error(f"刷流任务 [{task.name}] 删除内容种子失败 {name}: {err}")
                     continue
                 deleted += 1
-                details.append({"hash": h, "title": name, "reason": hit_reason, "size": size})
                 rows = self._get_task_data(task.id, "torrents") or {}
                 if h in rows:
                     rows[h]["deleted"] = True
                     rows[h]["deleted_time"] = time.time()
                     self._save_task_data(task.id, "torrents", rows)
                     self._recalculate_statistics(task.id)
-                report = self._new_run_report("disc_cleanup")
+                report = self._new_run_report("content_cleanup")
                 report.update({"success": True, "result": "completed", "deleted_count": 1,
                                "deleted_titles": [name],
-                               "reason_counts": {"下载中原盘清理": 1}})
+                               "reason_counts": {hit_reason: 1}})
                 report["finished_at"] = self._now_iso()
                 self._append_run(task.id, report)
-                logger.info(f"刷流任务 [{task.name}] 已删除下载中原盘种子和本地文件：{name}")
+                logger.info(f"刷流任务 [{task.name}] 已删除不适合下载的种子和本地文件：{name}")
         except Exception as err:  # noqa: BLE001
-            logger.warning(f"下载中原盘清理扫描失败: {err}")
+            logger.warning(f"下载中内容清理扫描失败: {err}")
         finally:
             session.close()
         if deleted:
-            logger.info(f"下载中原盘清理本轮完成：删除 {deleted} 个种子")
+            logger.info(f"下载中内容清理本轮完成：删除 {deleted} 个种子")
 
     # ---------- 115 上传期间 qB 上传让路 ----------
     QB_UPLOAD_THROTTLE_BPS = 1024  # 1 KiB/s，最大程度压低 qB 上传
