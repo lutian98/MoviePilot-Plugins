@@ -224,7 +224,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.6"
+    plugin_version = "0.5.7"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -629,6 +629,78 @@ class Brush2Pan(_PluginBase):
         self._save_config()
         self._refresh_scheduler()
         return schemas.Response(success=True, data=self._build_status_data())
+
+    # ---------- 115 上传期间 qB 上传让路 ----------
+    QB_UPLOAD_THROTTLE_BPS = 1024  # 1 KiB/s，最大程度压低 qB 上传
+
+    def _qb_for_upload_priority(self):
+        engine = getattr(self, "_upload_engine", None)
+        if not engine:
+            return None
+        try:
+            return engine._qb_client()
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"刷流直传：获取 QB 客户端失败: {err}")
+            return None
+
+    def _qb_set_upload_limits(self, up_limit: int, alt_up_limit: int) -> bool:
+        client = self._qb_for_upload_priority()
+        if not client:
+            return False
+        try:
+            client.app.set_preferences(up_limit=int(up_limit), alt_up_limit=int(alt_up_limit))
+            return True
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"刷流直传：设置 QB 上传限速失败: {err}")
+            return False
+
+    def _sync_qb_upload_priority(self, active: bool = False) -> None:
+        """115 上传期间把 qB 上传压到最低，队列清空后恢复原值。"""
+        engine = getattr(self, "_upload_engine", None)
+        if not engine:
+            return
+        try:
+            state = engine.get_data("state_v2") or {}
+        except Exception:
+            state = {}
+        active = bool(active or any(isinstance(rec, dict) and rec.get("status") == "copying"
+                                    for rec in state.values()))
+        try:
+            saved = engine.get_data("qb_upload_throttle") or {}
+        except Exception:
+            saved = {}
+        if active:
+            # 第一次进入：记录原始上传限速；qB 可能处于普通或替代限速模式，两者一起改。
+            if not saved.get("active"):
+                client = self._qb_for_upload_priority()
+                if not client:
+                    return
+                try:
+                    prefs = client.app.preferences()
+                    orig_up = int(prefs.get("up_limit") or 0)
+                    orig_alt = int(prefs.get("alt_up_limit") or 0)
+                except Exception as err:  # noqa: BLE001
+                    logger.warning(f"刷流直传：读取 QB 上传限速失败: {err}")
+                    return
+                saved = {"active": True, "up_limit": orig_up, "alt_up_limit": orig_alt,
+                         "throttle_bps": self.QB_UPLOAD_THROTTLE_BPS, "ts": time.time()}
+                engine.save_data("qb_upload_throttle", saved)
+                logger.info(f"刷流直传：115 上传开始，qB 上传限速 {self.QB_UPLOAD_THROTTLE_BPS} B/s"
+                            f"（原 up={orig_up}/alt={orig_alt}）")
+            # 每轮重新压一次，防止被 qB 调度或手工操作覆盖。
+            self._qb_set_upload_limits(self.QB_UPLOAD_THROTTLE_BPS, self.QB_UPLOAD_THROTTLE_BPS)
+            return
+        if saved.get("active"):
+            orig_up = int(saved.get("up_limit") or 0)
+            orig_alt = int(saved.get("alt_up_limit") or 0)
+            if self._qb_set_upload_limits(orig_up, orig_alt):
+                engine.save_data("qb_upload_throttle", {
+                    "active": False, "restored_up": orig_up, "restored_alt": orig_alt,
+                    "restored_at": time.time(),
+                })
+                logger.info(f"刷流直传：115 上传结束，恢复 qB 上传限速（up={orig_up}/alt={orig_alt}）")
+            else:
+                logger.warning("刷流直传：恢复 QB 上传限速失败，下一轮继续尝试")
 
     def get_upload_settings(self) -> schemas.Response:
         """返回直传、预筛、随机兜底配置（不含已保存的 token 明文，仅返回是否已设置）。"""
