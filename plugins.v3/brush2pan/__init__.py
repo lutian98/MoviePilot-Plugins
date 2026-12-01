@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import random
+import requests
 import re
 import threading
 import time
@@ -224,7 +225,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.7"
+    plugin_version = "0.5.8"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -633,26 +634,64 @@ class Brush2Pan(_PluginBase):
     # ---------- 115 上传期间 qB 上传让路 ----------
     QB_UPLOAD_THROTTLE_BPS = 1024  # 1 KiB/s，最大程度压低 qB 上传
 
-    def _qb_for_upload_priority(self):
+    def _qb_http_context(self):
         engine = getattr(self, "_upload_engine", None)
         if not engine:
             return None
-        try:
-            return engine._qb_client()
-        except Exception as err:  # noqa: BLE001
-            logger.warning(f"刷流直传：获取 QB 客户端失败: {err}")
+        conn = getattr(engine, "_qb_conn", None)
+        if not conn:
+            # 触发一次 qB 客户端构造，顺便记录连接参数
+            try:
+                engine._qb_client()
+            except Exception as err:  # noqa: BLE001
+                logger.warning(f"刷流直传：获取 QB 连接失败: {err}")
+            conn = getattr(engine, "_qb_conn", None)
+        if not conn or not conn.get("host"):
             return None
+        base = str(conn["host"]).rstrip("/")
+        session = requests.Session()
+        try:
+            session.post(base + "/api/v2/auth/login",
+                         data={"username": conn.get("username") or "",
+                               "password": conn.get("password") or ""},
+                         headers={"Referer": base}, timeout=15)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"刷流直传：QB 登录失败: {err}")
+            session.close()
+            return None
+        return session, base
+
+    def _qb_read_preferences(self):
+        ctx = self._qb_http_context()
+        if not ctx:
+            return None
+        session, base = ctx
+        try:
+            resp = session.get(base + "/api/v2/app/preferences", timeout=15)
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"刷流直传：读取 QB 偏好失败: {err}")
+            return None
+        finally:
+            session.close()
 
     def _qb_set_upload_limits(self, up_limit: int, alt_up_limit: int) -> bool:
-        client = self._qb_for_upload_priority()
-        if not client:
+        ctx = self._qb_http_context()
+        if not ctx:
             return False
+        session, base = ctx
         try:
-            client.app.set_preferences(up_limit=int(up_limit), alt_up_limit=int(alt_up_limit))
+            body = json.dumps({"up_limit": int(up_limit), "alt_up_limit": int(alt_up_limit)})
+            resp = session.post(base + "/api/v2/app/setPreferences",
+                                data={"json": body}, headers={"Referer": base}, timeout=15)
+            resp.raise_for_status()
             return True
         except Exception as err:  # noqa: BLE001
             logger.warning(f"刷流直传：设置 QB 上传限速失败: {err}")
             return False
+        finally:
+            session.close()
 
     def _sync_qb_upload_priority(self, active: bool = False) -> None:
         """115 上传期间把 qB 上传压到最低，队列清空后恢复原值。"""
@@ -672,11 +711,10 @@ class Brush2Pan(_PluginBase):
         if active:
             # 第一次进入：记录原始上传限速；qB 可能处于普通或替代限速模式，两者一起改。
             if not saved.get("active"):
-                client = self._qb_for_upload_priority()
-                if not client:
+                prefs = self._qb_read_preferences()
+                if not prefs:
                     return
                 try:
-                    prefs = client.app.preferences()
                     orig_up = int(prefs.get("up_limit") or 0)
                     orig_alt = int(prefs.get("alt_up_limit") or 0)
                 except Exception as err:  # noqa: BLE001
