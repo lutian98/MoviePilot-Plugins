@@ -569,7 +569,6 @@ class UploadEngine:
                 results = r.json().get("results") or []
             want = self._norm_title(title)
             best = None      # (score, item)
-            fallback = None  # 同年份、搜索排名靠前的结果（标题译名/原名无法直接比对时兜底）
             for item in results:
                 name = item.get("title") or item.get("name") or ""
                 orig = item.get("original_title") or item.get("original_name") or ""
@@ -602,11 +601,11 @@ class UploadEngine:
                     score += 2
                 if score >= 6 and (best is None or score > best[0]):
                     best = (score, item)
-                if fallback is None and year and ry == year and len((title or "").strip()) >= 6:
-                    fallback = item
             if best:
                 return best[1]
-            return fallback
+            # 不再接受“同年份但标题不相似”的兜底，避免把 School-Live 误配成 Özcan。
+            logger.info(f"刷流直传：TMDB 标题未匹配 query={title!r} year={year}")
+            return None
         except Exception as e:  # noqa: BLE001
             self._tmdb_transient = True
             logger.warning(f"刷流直传：TMDB 查询失败 {title}: {e}")
@@ -968,7 +967,7 @@ class UploadEngine:
         for h, rec in list(state.items()):
             if h in live_hashes:
                 continue
-            if (rec or {}).get("status") == "copying":
+            if (rec or {}).get("status") in ("copying", "done", "review"):
                 continue
             if now - float((rec or {}).get("ts") or 0) < 86400:
                 continue
@@ -996,7 +995,8 @@ class UploadEngine:
                 getattr(t, "hash", "") for t in torrents
                 if float(getattr(t, "added_on", 0) or 0) >= self._since
             }
-            stale = [h for h in list(state.keys()) if h not in allowed]
+            stale = [h for h in list(state.keys())
+                     if h not in allowed and (state.get(h) or {}).get("status") not in ("done", "review")]
             if stale:
                 for h in stale:
                     state.pop(h, None)
@@ -1385,6 +1385,23 @@ class UploadEngine:
                 rec["reason"] = "已上传（CD2 任务已完成，目标文件可能已移动）"
                 logger.info(f"刷流直传：DONE {folder}/{target_name}（CD2 已完成，目标不存在也按完成记录）")
                 return "done", "已上传"
+            # CD2 的 Pending/Scanning/Scanned 可能永久卡住；超时后取消旧任务，
+            # 由外层重试重新创建 CopyFile，避免一直复用同一张卡住的任务。
+            if status in ("Pending", "Scanning", "Scanned"):
+                age = time.time() - float(rec.get("copy_started") or rec.get("ts") or 0)
+                if age > COPY_TIMEOUT:
+                    task_key = f"{rec.get('src')}:{folder}"
+                    try:
+                        self._cd2_checked("CancelCopyTask", {"sourcePath": rec.get("src"), "destPath": folder}, timeout=60)
+                    except Exception as err:  # noqa: BLE001
+                        logger.warning(f"刷流直传：取消卡住复制任务失败 {task_key}: {err}")
+                    try:
+                        self._cd2_checked("RemoveCopyTasks", {"taskKeys": [task_key]}, timeout=60)
+                    except Exception as err:  # noqa: BLE001
+                        logger.warning(f"刷流直传：移除卡住复制任务失败 {task_key}: {err}")
+                    logger.warning(f"刷流直传：复制任务卡在 {status} 超过 {COPY_TIMEOUT}s，取消并准备重建 {folder}")
+                    return "error", f"复制任务卡在 {status} 超过 2 小时，已取消重建"
+                return "copying", f"复制任务 {status}，等待完成"
         return "copying", "复制中"
 
     # ---------- 预筛 / 删除保护（供 BrushFlow 宿主调用） ----------
