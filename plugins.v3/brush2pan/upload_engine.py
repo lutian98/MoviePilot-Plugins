@@ -80,6 +80,21 @@ def _resolution_ok(name: str) -> Tuple[bool, str]:
 STRIP_TITLE_TOKENS = {"usa", "cc", "2in1", "hybrid", "remastered", "uncut", "imax",
                       "dubbed", "subbed", "dual", "multi", "2audios", "hc"}
 EP_TOKEN_RE = re.compile(r"(?i)^s(\d{2,3})(e\d{1,3})?$")
+
+# 下载前可确定的不适合内容：体育/剧集栏目/电视网/合集
+SERIES_TITLE_RE = re.compile(
+    r"(?i)(?:全\s*\d+\s*集|第\s*[一二三四五六七八九十\d]+\s*季|season\s*\d+|"
+    r"\bS\d{2,3}(?:E\d{1,3})?\b|\bEP?\s*\d{1,4}\b|CCTV-?\d|\bTVB\b|"
+    r"\bJade\b|\bCOMPLETE\b|真人秀|纪录片栏目)"
+)
+SPORT_TITLE_RE = re.compile(
+    r"(?i)(?:\bNFL\b|\bNBA\b|\bNHL\b|\bMLB\b|\bUFC\b|\bATP\b|\bWTA\b|"
+    r"Serie\s*A|Premier\s*League|\bF[12]\b|Formula[ ._-]?[12]|Grand\s*Prix|Matchday)"
+)
+EP_FILE_RE = re.compile(r"(?i)(?<![a-z0-9])(?:ep?|e)[ ._-]?(\d{1,4})(?![0-9])")
+CN_EP_FILE_RE = re.compile(r"(?:第\s*\d+\s*集|[（(]\s*\d{1,3}\s*[)）])")
+NUM_PREFIX_RE = re.compile(r"^\s*\d{1,3}\s*[. _-]")
+SEASON_PATH_RE = re.compile(r"(?i)(?:^|/)(?:season\s*\d+|s\d{2,3})(?:/|$)")
 YEAR_RE = re.compile(r"(?<![0-9])((?:19|20)\d{2})(?![0-9])")
 def _tokens(name: str) -> list:
     return [t for t in TOKEN_SPLIT_RE.split(name or "") if t]
@@ -151,6 +166,10 @@ class UploadEngine:
         self._downloader_helper = DownloaderHelper()
         self._tmdb_key = str(cfg.get("tmdb_key") or getattr(settings, "TMDB_API_KEY", "") or "")
         self._require_chs = bool(cfg.get("require_chs", True))
+        try:
+            self._prefilter_require_tmdb = bool((getattr(host, "_prefilter_cfg", {}) or {}).get("require_tmdb", True))
+        except Exception:
+            self._prefilter_require_tmdb = True
         self._accept_hardcoded_subs = bool(cfg.get("accept_hardcoded_subs", True))
         try:
             self._since = float(cfg.get("since") or 0)
@@ -1484,6 +1503,11 @@ class UploadEngine:
         if meta.get("is_tv"):
             return False, "剧集"
         text = f"{title or ''} {description or ''}"
+        # 标题强特征：中文剧集/栏目、电视网、体育赛事；不依赖站点分类
+        if SERIES_TITLE_RE.search(text):
+            return False, "剧集/栏目"
+        if SPORT_TITLE_RE.search(text):
+            return False, "体育"
         if DISC_TITLE_RE.search(text):
             return False, "蓝光原盘"
         if AUDIO_BAD.search(text):
@@ -1505,6 +1529,9 @@ class UploadEngine:
             runtime = (detail or {}).get("runtime")
             if runtime and self._min_runtime_min and float(runtime) < self._min_runtime_min:
                 return False, f"短片（TMDB {float(runtime):.0f} 分钟 < {self._min_runtime_min} 分钟）"
+        elif getattr(self, "_prefilter_require_tmdb", True):
+            # 无法识别 TMDB 的种子不下载：先浪费一个下载槽/流量，最后仍会被精判拒绝。
+            return False, "TMDB 未识别"
         # 中字不确定：宽松放行，下载后 _has_chs 精判
         return True, ""
 
