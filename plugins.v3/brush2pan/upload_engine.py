@@ -24,6 +24,7 @@ import gzip
 import threading
 import tarfile
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1315,9 +1316,16 @@ class UploadEngine:
             self.save_data("state_v2", state)
             return
         if existing and existing.get("status") != "Failed":
+            status = str(existing.get("status") or "")
+            started = self._cd2_time_epoch(existing.get("startTime")) or float(rec.get("copy_started") or rec.get("ts") or 0)
+            if status in ("Pending", "Scanning", "Scanned") and time.time() - started > COPY_TIMEOUT:
+                self._cancel_stuck_copy_task(rec)
+                self._schedule_retry(state, h, name, f"复制任务卡在 {status} 超过 2 小时，已取消重建")
+                self.save_data("state_v2", state)
+                return
             rec["copy_started"] = time.time()
             state[h] = rec
-            logger.info(f"刷流直传：已存在复制任务（{existing.get('status')}），等待完成")
+            logger.info(f"刷流直传：已存在复制任务（{status}），等待完成")
             self.save_data("state_v2", state)
             return
         rec["copy_started"] = time.time()
@@ -1330,6 +1338,30 @@ class UploadEngine:
         except Exception as e:  # noqa: BLE001
             self._schedule_retry(state, h, name, f"复制失败: {e}")
         self.save_data("state_v2", state)
+
+    @staticmethod
+    def _cd2_time_epoch(value: Any) -> float:
+        """把 CD2 的 RFC3339 时间转成 epoch；解析失败返回 0。"""
+        if not value:
+            return 0.0
+        try:
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _cancel_stuck_copy_task(self, rec: dict) -> None:
+        """取消并移除卡住的 CD2 复制任务，下一轮重新创建 CopyFile。"""
+        folder = rec.get("dst_dir")
+        src = rec.get("src")
+        task_key = f"{src}:{folder}"
+        try:
+            self._cd2_checked("CancelCopyTask", {"sourcePath": src, "destPath": folder}, timeout=60)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"刷流直传：取消卡住复制任务失败 {task_key}: {err}")
+        try:
+            self._cd2_checked("RemoveCopyTasks", {"taskKeys": [task_key]}, timeout=60)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"刷流直传：移除卡住复制任务失败 {task_key}: {err}")
 
     def _check_copying(self, rec: dict):
         """返回 (result, reason)；result: done / copying / error。"""
@@ -1388,17 +1420,9 @@ class UploadEngine:
             # CD2 的 Pending/Scanning/Scanned 可能永久卡住；超时后取消旧任务，
             # 由外层重试重新创建 CopyFile，避免一直复用同一张卡住的任务。
             if status in ("Pending", "Scanning", "Scanned"):
-                age = time.time() - float(rec.get("copy_started") or rec.get("ts") or 0)
-                if age > COPY_TIMEOUT:
-                    task_key = f"{rec.get('src')}:{folder}"
-                    try:
-                        self._cd2_checked("CancelCopyTask", {"sourcePath": rec.get("src"), "destPath": folder}, timeout=60)
-                    except Exception as err:  # noqa: BLE001
-                        logger.warning(f"刷流直传：取消卡住复制任务失败 {task_key}: {err}")
-                    try:
-                        self._cd2_checked("RemoveCopyTasks", {"taskKeys": [task_key]}, timeout=60)
-                    except Exception as err:  # noqa: BLE001
-                        logger.warning(f"刷流直传：移除卡住复制任务失败 {task_key}: {err}")
+                started = self._cd2_time_epoch(task.get("startTime")) or float(rec.get("copy_started") or rec.get("ts") or 0)
+                if time.time() - started > COPY_TIMEOUT:
+                    self._cancel_stuck_copy_task(rec)
                     logger.warning(f"刷流直传：复制任务卡在 {status} 超过 {COPY_TIMEOUT}s，取消并准备重建 {folder}")
                     return "error", f"复制任务卡在 {status} 超过 2 小时，已取消重建"
                 return "copying", f"复制任务 {status}，等待完成"
