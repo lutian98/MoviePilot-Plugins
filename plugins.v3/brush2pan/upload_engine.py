@@ -1276,7 +1276,28 @@ class UploadEngine:
                "name": name, "title": tmdb.get("title") or tmdb.get("name"),
                "year": year, "tmdb": tmdb.get("id"), "src": src, "dst_dir": dst_dir,
                "orig_name": os.path.basename(video["name"]), "target_name": fname,
-               "size": video["size"], "audio": audio_reason, "ts": time.time()}
+               "size": video["size"], "resolution": meta.get("resolution"), "audio": audio_reason, "ts": time.time()}
+        # 同片不同分辨率去重：同一 TMDB 影片只允许一个版本进入复制/完成（先完成者优先），
+        # 避免 2160p 和 1080p 各传一份。相同 hash 不在此列。
+        candidate_tmdb = str(tmdb.get("id") or "")
+        for other_hash, other in (state or {}).items():
+            if other_hash == h or not isinstance(other, dict):
+                continue
+            if other.get("status") not in ("copying", "planned", "done"):
+                continue
+            other_tmdb = str(other.get("tmdb") or "")
+            same_tmdb = bool(candidate_tmdb and other_tmdb and candidate_tmdb == other_tmdb)
+            same_folder = bool(dst_dir and other.get("dst_dir") == dst_dir)
+            if not (same_tmdb or same_folder):
+                continue
+            other_res = str(other.get("resolution") or "").strip()
+            other_status = str(other.get("status") or "")
+            state[h] = {"status": "review", "name": name,
+                        "reason": f"同片已有版本（{other_res or '未知分辨率'}，{other_status}），单分辨率去重",
+                        "meta": meta, "tmdb": tmdb.get("id"), "ts": time.time()}
+            logger.info(f"刷流直传：REJECT {name} → 同片已有版本（{other_res or '未知分辨率'}，{other_status}）")
+            self.save_data("state_v2", state)
+            return
         # 同片同目标已有另一个版本在复制/已完成时，直接记重复版本，避免并发 CopyFile 产生两个文件。
         for other_hash, other in (state or {}).items():
             if other_hash == h or not isinstance(other, dict):
