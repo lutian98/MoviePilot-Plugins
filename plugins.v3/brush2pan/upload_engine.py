@@ -193,6 +193,76 @@ class UploadEngine:
     def get_state(self) -> bool:
         return bool(self._enabled)
 
+    # ---------- 预筛去重：同一 TMDB 影片只允许一个版本进入下载 ----------
+    def _prefilter_claims(self) -> dict:
+        try:
+            data = self.get_data("prefilter_claims") or {}
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_prefilter_claims(self, claims: dict) -> None:
+        try:
+            self.save_data("prefilter_claims", claims)
+        except Exception:
+            pass
+
+    def _same_film_state(self, tmdb_id) -> Optional[dict]:
+        """已有 copying/planned/done 的同 TMDB 影片版本则返回该条记录。"""
+        tmdb_id = str(tmdb_id or "")
+        if not tmdb_id:
+            return None
+        try:
+            state = self.get_data("state_v2") or {}
+        except Exception:
+            state = {}
+        for rec in (state or {}).values():
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("tmdb") or "") != tmdb_id:
+                continue
+            if rec.get("status") in ("copying", "planned", "done"):
+                return rec
+        return None
+
+    def _prefilter_claim(self, tmdb_id, title: str, ttl: int = 86400) -> Tuple[bool, str]:
+        """返回 (是否已被占用, 已有标题)。通过预筛后调用 claim 占位。"""
+        tmdb_id = str(tmdb_id or "")
+        if not tmdb_id:
+            return False, ""
+        claims = self._prefilter_claims()
+        now = time.time()
+        # 清理过期 claim
+        claims = {k: v for k, v in claims.items()
+                  if isinstance(v, dict) and now - float(v.get("ts") or 0) < ttl}
+        old = claims.get(tmdb_id)
+        if old:
+            self._save_prefilter_claims(claims)
+            return True, str(old.get("title") or "")
+        self._save_prefilter_claims(claims)
+        return False, ""
+
+    def claim_prefilter_tmdb(self, tmdb_id, title: str, ttl: int = 86400) -> None:
+        tmdb_id = str(tmdb_id or "")
+        if not tmdb_id:
+            return
+        claims = self._prefilter_claims()
+        now = time.time()
+        claims = {k: v for k, v in claims.items()
+                  if isinstance(v, dict) and now - float(v.get("ts") or 0) < ttl}
+        claims[tmdb_id] = {"title": title or "", "ts": now}
+        self._save_prefilter_claims(claims)
+
+    def release_prefilter_claim(self, title: str) -> None:
+        """下载器添加失败时释放占位，避免同片在 TTL 内被永久挡住。"""
+        if not title:
+            return
+        claims = self._prefilter_claims()
+        keep = {k: v for k, v in claims.items()
+                if not (isinstance(v, dict) and str(v.get("title") or "") == str(title))}
+        if len(keep) != len(claims):
+            self._save_prefilter_claims(keep)
+
     @property
     def plugin_name(self) -> str:
         return "刷流直传"
@@ -1544,6 +1614,13 @@ class UploadEngine:
         tmdb = self._tmdb_search(meta["cn"] or meta["title"], meta["year"], meta["is_tv"],
                                 extra_variants=meta.get("variants"))
         if tmdb:
+            tmdb_id = tmdb.get("id")
+            existing = self._same_film_state(tmdb_id)
+            if existing:
+                return False, f"同片已有版本（{existing.get('resolution') or '未知分辨率'}，{existing.get('status')}）"
+            claimed, claimed_title = self._prefilter_claim(tmdb_id, title or "")
+            if claimed:
+                return False, f"同片本轮已通过预筛（{claimed_title or '同片'}）"
             ok, reason, detail = self._genre_check(tmdb, meta["is_tv"])
             if not ok:
                 return False, reason
@@ -1554,6 +1631,8 @@ class UploadEngine:
             # 无法识别 TMDB 的种子不下载：先浪费一个下载槽/流量，最后仍会被精判拒绝。
             return False, "TMDB 未识别"
         # 中字不确定：宽松放行，下载后 _has_chs 精判
+        if tmdb:
+            self.claim_prefilter_tmdb(tmdb.get("id"), title or "")
         return True, ""
 
     def protected_hashes(self) -> set:
