@@ -234,7 +234,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.13"
+    plugin_version = "0.5.14"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -2077,6 +2077,12 @@ class Brush2Pan(_PluginBase):
                 continue
             hash_string = self.__download(torrent)
             if not hash_string:
+                try:
+                    engine = getattr(self, "_upload_engine", None)
+                    if engine:
+                        engine.release_prefilter_claim(torrent.title)
+                except Exception:
+                    pass
                 report["reason_counts"]["下载器添加失败"] += 1
                 continue
             self._record_download_added(torrent, site, task, hash_string, torrent_tasks, all_torrent_tasks, report)
