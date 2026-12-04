@@ -234,7 +234,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.19"
+    plugin_version = "0.5.20"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -2011,8 +2011,12 @@ class Brush2Pan(_PluginBase):
             rows.update(task_rows)
         return rows
 
-    def _live_qb_brush_size(self) -> Optional[float]:
+    def _live_qb_brush_size(self, force: bool = False) -> Optional[float]:
         """以 qB 当前实际存在的刷流种子为准计算全局体积，避免历史 task 记录误超限。"""
+        now = time.time()
+        cache = getattr(self, "_live_qb_size_cache", None)
+        if not force and cache and now - float(cache[0] or 0) < 30:
+            return cache[1]
         # 优先用当前任务绑定的下载器客户端，避免重复登录/上下文丢失。
         try:
             client = self.downloader
@@ -2023,6 +2027,7 @@ class Brush2Pan(_PluginBase):
                     if "刷流-" in tags:
                         total += float(getattr(t, "size", 0) or 0)
                 logger.info(f"刷流直传：全局保种体积按 qB 实际种子计算 {total/1024**3:.1f} GiB")
+                self._live_qb_size_cache = (now, total)
                 return total
         except Exception as err:  # noqa: BLE001
             logger.warning(f"刷流直传：下载器客户端读取刷流体积失败: {err}")
@@ -2044,6 +2049,7 @@ class Brush2Pan(_PluginBase):
                 if any(tag.startswith("刷流-") for tag in tags):
                     total += float(row.get("size") or 0)
             logger.info(f"刷流直传：全局保种体积按 qB HTTP 实际种子计算 {total/1024**3:.1f} GiB")
+            self._live_qb_size_cache = (now, total)
             return total
         except Exception as err:  # noqa: BLE001
             logger.warning(f"刷流直传：读取 qB 实际做种体积失败，回退 task 记录: {err}")
@@ -2313,7 +2319,11 @@ class Brush2Pan(_PluginBase):
                 return False, reason
         global_disksize = getattr(self, "_global_disksize", None)
         if global_disksize:
-            if global_torrents_size is None:
+            # 全局保种体积强制以 qB 当前实际刷流种子为准，禁止历史 task 记录参与判断。
+            live_size = self._live_qb_brush_size()
+            if live_size is not None:
+                global_torrents_size = live_size
+            elif global_torrents_size is None:
                 global_torrents_size = self._calculate_global_seeding_size()
             estimated_global_size = global_torrents_size + (add_torrent_size or 0)
             if estimated_global_size > float(global_disksize) * 1024 ** 3:
