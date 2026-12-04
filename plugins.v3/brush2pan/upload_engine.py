@@ -172,6 +172,10 @@ class UploadEngine:
             self._prefilter_require_tmdb = True
         self._accept_hardcoded_subs = bool(cfg.get("accept_hardcoded_subs", True))
         try:
+            self._min_chs_confidence = float(cfg.get("min_chs_confidence") or 0.80)
+        except Exception:
+            self._min_chs_confidence = 0.80
+        try:
             self._since = float(cfg.get("since") or 0)
         except Exception:
             self._since = 0.0
@@ -724,7 +728,11 @@ class UploadEngine:
     def _cjk(text: str) -> bool:
         return bool(re.search(r"[\u4e00-\u9fff]", text or ""))
 
-    def _has_chs_cached(self, video: dict, files: List[Any], meta: Optional[dict] = None) -> Tuple[bool, str]:
+    @staticmethod
+    def _cjk_count(text: str) -> int:
+        return len(re.findall(r"[\u4e00-\u9fff]", text or ""))
+
+    def _has_chs_cached(self, video: dict, files: List[Any], meta: Optional[dict] = None):
         path = self._video_path(video)
         cache = getattr(self, "_chs_cache", None)
         if cache is None:
@@ -736,13 +744,17 @@ class UploadEngine:
             cache[path] = result
         return result
 
-    def _sub_text_sample(self, path: str, stream_index: int) -> str:
-        """从指定字幕流抽文本（srt），用于判断是否真的含中文。"""
+    def _sub_text_sample(self, path: str, stream_index: int, start: float = 0.0,
+                         duration: float = 60.0) -> str:
+        """从指定字幕流抽一段文本（srt），用于判断是否真的含中文。"""
         ffmpeg = shutil.which("ffmpeg") or "/usr/local/bin/ffmpeg"
         try:
-            r = subprocess.run([ffmpeg, "-v", "quiet", "-nostdin", "-i", path,
-                                "-map", f"0:{stream_index}", "-t", "60", "-f", "srt", "-"],
-                               capture_output=True, timeout=30)
+            cmd = [ffmpeg, "-v", "quiet", "-nostdin"]
+            if start and start > 0:
+                cmd += ["-ss", str(start)]
+            cmd += ["-i", path, "-map", f"0:{stream_index}", "-t", str(duration),
+                    "-f", "srt", "-"]
+            r = subprocess.run(cmd, capture_output=True, timeout=30)
         except Exception:
             return ""
         raw = r.stdout or b""
@@ -755,6 +767,18 @@ class UploadEngine:
                 return txt[:200000]
         return ""
 
+    @staticmethod
+    def _chs_text_confidence(text: str):
+        """按中文字符数量给置信度；只有片名/制作信息里的少量汉字不算高置信。"""
+        n = UploadEngine._cjk_count(text)
+        if n >= 100:
+            return 0.95, f"中文字符 {n} 个"
+        if n >= 30:
+            return 0.75, f"中文字符 {n} 个"
+        if n >= 5:
+            return 0.40, f"仅少量中文字符 {n} 个"
+        return 0.0, "无中文"
+
     def _sub_streams(self, path: str) -> List[dict]:
         ffprobe = shutil.which("ffprobe") or "/usr/local/bin/ffprobe"
         try:
@@ -766,31 +790,43 @@ class UploadEngine:
         except Exception:
             return []
 
-    def _has_chs(self, video: dict, files: List[Any], meta: Optional[dict] = None) -> Tuple[bool, str]:
-        """判断是否含中字：外挂字幕（解码后验中文）→ 文件名标注 → 内嵌流逐条验内容。"""
+    def _has_chs(self, video: dict, files: List[Any], meta: Optional[dict] = None):
+        """返回 (是否通过, 理由, 中字置信度 0~1)。高置信才允许进入 CD2。"""
+        best_conf = 0.0
+        best_reason = "未发现中文字幕"
         name = video.get("name", "")
         path = self._video_path(video)
+        # 1) 外挂字幕：按中文覆盖量给分，不再“出现两个汉字就过”
         for f in files:
             fname = getattr(f, "name", "")
-            if os.path.splitext(fname)[1].lower() in self.SUB_EXT:
+            if os.path.splitext(fname)[1].lower() not in self.SUB_EXT:
+                continue
+            try:
+                blob = open(os.path.join(self._save_prefix, fname.lstrip("/")), "rb").read(2_000_000)
+            except Exception:
+                continue
+            for enc in ("utf-8", "utf-16", "gbk"):
                 try:
-                    blob = open(os.path.join(self._save_prefix, fname.lstrip("/")), "rb").read(262144)
+                    txt = blob.decode(enc, "ignore")
                 except Exception:
                     continue
-                for enc in ("utf-8", "utf-16", "gbk"):
-                    try:
-                        if self._cjk(blob.decode(enc, "ignore")):
-                            return True, f"外挂中文字幕 {os.path.basename(fname)}"
-                    except Exception:
-                        continue
+                conf, detail = self._chs_text_confidence(txt)
+                if conf > best_conf:
+                    best_conf, best_reason = conf, f"外挂字幕：{detail}（{os.path.basename(fname)}）"
+                break
+        # 2) 文件名/标题标注只能给低置信，不能单独通过
         if re.search(r"(中字|中文字幕|简繁|简中|繁中|简体|繁体|CHS|CHT|Chinese)", name, re.I):
-            return True, "文件名标注中字"
+            if best_conf < 0.40:
+                best_conf, best_reason = 0.40, "文件名/标题标注中字（低置信，未验证实际字幕）"
         streams = self._sub_streams(path)
         if not streams:
-            return False, "未发现中文字幕（无外挂、无内嵌字幕流）"
+            return (best_conf >= self._min_chs_confidence,
+                    f"{best_reason}；无内嵌字幕流" if best_conf else "未发现中文字幕（无外挂、无内嵌字幕流）",
+                    best_conf)
         text_codecs = {"subrip", "ass", "ssa", "webvtt", "mov_text", "srt", "text"}
         image_codecs = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"}
-        forced_cjk = False
+        duration = self._media_duration(video) or 0.0
+
         def _meta(st):
             tags = st.get("tags") or {}
             lang = str(tags.get("language") or "").lower()
@@ -801,39 +837,48 @@ class UploadEngine:
             tagged = (lang in ("chi", "zho", "zh", "cmn", "yue", "chs", "cht") or
                       bool(re.search(r"(中|简|繁|CHS|CHT|Chinese)", title, re.I)))
             return lang, title, forced, codec, tagged
-        # 第一优先：语言/标题标了中文的文本字幕；其次才抽 1~2 条无语言标记文本字幕
+
+        def _sample_conf(st):
+            idx = st.get("index")
+            if not isinstance(idx, int):
+                return 0.0, "无索引"
+            samples = [self._sub_text_sample(path, idx, 0, 60)]
+            if duration and duration > 120:
+                samples.append(self._sub_text_sample(path, idx, duration * 0.5, 60))
+            text = "\n".join(x for x in samples if x)
+            return self._chs_text_confidence(text)
+
         text_streams = [st for st in streams if (st.get("codec_name") or "") in text_codecs]
         tagged_text = [st for st in text_streams if _meta(st)[4]]
         untagged_text = [st for st in text_streams if not _meta(st)[4]]
+        # 3) 有语言/标题标记的文本字幕：验证内容；只有少量汉字仍是低置信
         for st in tagged_text:
             lang, title, forced, codec, _ = _meta(st)
-            idx = st.get("index")
-            sample = self._sub_text_sample(path, idx) if isinstance(idx, int) else ""
-            has_cjk = bool(re.search(r"[\u4e00-\u9fff]{2,}", sample or ""))
-            if has_cjk:
-                if forced:
-                    forced_cjk = True
-                    continue
-                return True, f"内嵌文本中字 {lang or title or codec}"
-        for st in untagged_text[:2]:
+            if forced:
+                continue
+            conf, detail = _sample_conf(st)
+            if conf > best_conf:
+                best_conf = conf
+                best_reason = f"内嵌文本字幕：{detail}"
+        # 4) 无标记文本字幕：最多抽查前 5 条，按覆盖量打分
+        for st in untagged_text[:5]:
             lang, title, forced, codec, _ = _meta(st)
-            idx = st.get("index")
-            sample = self._sub_text_sample(path, idx) if isinstance(idx, int) else ""
-            if re.search(r"[\u4e00-\u9fff]{2,}", sample or ""):
-                if forced:
-                    forced_cjk = True
-                    continue
-                return True, f"内嵌文本字幕含中文（{codec}）"
+            if forced:
+                continue
+            conf, detail = _sample_conf(st)
+            if conf > best_conf:
+                best_conf = conf
+                best_reason = f"内嵌文本字幕（无语言标记）：{detail}"
+        # 5) 图形字幕：没有 OCR，只能给中置信，不能独立放行
         for st in streams:
             lang, title, forced, codec, tagged = _meta(st)
-            if codec in image_codecs and tagged:
-                if forced:
-                    forced_cjk = True
-                    continue
-                return True, f"内嵌图形中字 {lang or title or codec}"
-        if forced_cjk:
-            return False, "仅有强制/特效字幕（非完整中字）"
-        return False, f"内嵌字幕 {len(streams)} 条，但未检出中文"
+            if codec in image_codecs:
+                if tagged and not forced and best_conf < 0.55:
+                    best_conf = 0.55
+                    best_reason = f"内嵌图形字幕按语言标记（{lang or title or codec}，无 OCR，中置信）"
+        if best_conf >= self._min_chs_confidence:
+            return True, best_reason, best_conf
+        return False, f"{best_reason}（置信度 {best_conf:.2f} < {self._min_chs_confidence:.2f}）", best_conf
 
     def _video_path(self, video: dict) -> str:
         name = video.get("name") or ""
@@ -917,7 +962,8 @@ class UploadEngine:
             return False, f"音轨声道未知（{codec}）"
         return True, f"音轨 {tag}（通过）"
 
-    def _judge(self, meta: dict, video: dict, chs_ok: bool = True, chs_reason: str = "") -> Tuple[bool, str]:
+    def _judge(self, meta: dict, video: dict, chs_ok: bool = True, chs_reason: str = "",
+               chs_confidence: float = 1.0) -> Tuple[bool, str]:
         name = video.get("name", "")
         nl = name.lower()
         size_mb = (video.get("size") or 0) / 1024 / 1024
@@ -936,7 +982,9 @@ class UploadEngine:
             return False, "sample"
         if self._require_chs and not chs_ok:
             return False, f"无中字（{chs_reason}）"
-        return True, "通过（中字✓）"
+        if self._require_chs and float(chs_confidence or 0) < self._min_chs_confidence:
+            return False, f"中字置信度不足（{float(chs_confidence or 0):.2f} < {self._min_chs_confidence:.2f}；{chs_reason}）"
+        return True, f"通过（中字✓，置信度 {float(chs_confidence or 0):.2f}）"
 
     @staticmethod
     def _build_names(meta: dict, tmdb: dict, video: dict) -> Tuple[int, str, str]:
@@ -1342,11 +1390,15 @@ class UploadEngine:
                 return
         chs_meta = {"tmdb_lang": tmdb.get("original_language"),
                     "tmdb_title": tmdb.get("title") or tmdb.get("name")}
-        chs_ok, chs_reason = (True, "未检查") if not self._require_chs else self._has_chs_cached(video, files, chs_meta)
+        if not self._require_chs:
+            chs_ok, chs_reason, chs_conf = True, "未检查", 1.0
+        else:
+            chs_ok, chs_reason, chs_conf = self._has_chs_cached(video, files, chs_meta)
         if self._require_chs and not chs_ok and self._accept_hardcoded_subs:
             clue_text = f"{name} {self._site_description(h)}"
             if self._hardcoded_chs_clue(clue_text):
-                chs_ok, chs_reason = True, "硬字幕线索（站点描述含硬字幕+中文）"
+                # 站点描述只能作为低置信辅助证据，不能单独放行。
+                chs_ok, chs_reason, chs_conf = True, "硬字幕线索（站点描述，低置信）", 0.30
         if self._require_chs and not chs_ok and "执行失败" in chs_reason:
             self._schedule_retry(state, h, name, f"中字检测失败: {chs_reason}")
             self.save_data("state_v2", state)
@@ -1361,7 +1413,7 @@ class UploadEngine:
                 logger.info(f"刷流直传：REJECT {name} → {audio_reason}")
             self.save_data("state_v2", state)
             return
-        ok, reason = self._judge(meta, video, chs_ok, chs_reason)
+        ok, reason = self._judge(meta, video, chs_ok, chs_reason, chs_conf)
         if not ok:
             state[h] = {"status": "review", "name": name, "reason": reason, "meta": meta, "ts": time.time()}
             logger.info(f"刷流直传：REJECT {name} → {reason}")
@@ -1375,7 +1427,8 @@ class UploadEngine:
                "name": name, "title": tmdb.get("title") or tmdb.get("name"),
                "year": year, "tmdb": tmdb.get("id"), "src": src, "dst_dir": dst_dir,
                "orig_name": os.path.basename(video["name"]), "target_name": fname,
-               "size": video["size"], "resolution": meta.get("resolution"), "audio": audio_reason, "ts": time.time()}
+               "size": video["size"], "resolution": meta.get("resolution"), "audio": audio_reason,
+               "chs": chs_reason, "chs_confidence": round(float(chs_conf or 0), 2), "ts": time.time()}
         # 同片不同分辨率去重：同一 TMDB 影片只允许一个版本进入复制/完成（先完成者优先），
         # 避免 2160p 和 1080p 各传一份。相同 hash 不在此列。
         candidate_tmdb = str(tmdb.get("id") or "")
