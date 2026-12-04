@@ -234,7 +234,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.16"
+    plugin_version = "0.5.17"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -2011,12 +2011,44 @@ class Brush2Pan(_PluginBase):
             rows.update(task_rows)
         return rows
 
+    def _live_qb_brush_size(self) -> Optional[float]:
+        """以 qB 当前实际存在的刷流种子为准计算全局体积，避免历史 task 记录误超限。"""
+        ctx_fn = getattr(self._host, "_qb_http_context", None)
+        if not callable(ctx_fn):
+            return None
+        session = None
+        try:
+            ctx = ctx_fn()
+            if not ctx:
+                return None
+            session, base = ctx
+            resp = session.get(base + "/api/v2/torrents/info", params={"filter": "all"}, timeout=20)
+            resp.raise_for_status()
+            total = 0.0
+            for row in resp.json() or []:
+                tags = [t.strip() for t in str(row.get("tags") or "").split(",") if t.strip()]
+                if any(tag.startswith("刷流-") for tag in tags):
+                    total += float(row.get("size") or 0)
+            return total
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"刷流直传：读取 qB 实际做种体积失败，回退 task 记录: {err}")
+            return None
+        finally:
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+
     def _calculate_global_seeding_size(
         self,
         current_task_id: Optional[str] = None,
         current_torrent_tasks: Optional[Dict[str, dict]] = None,
     ) -> float:
-        """汇总所有任务未删除种子的体积，并允许使用当前任务的内存快照。"""
+        """优先按 qB 实际刷流种子汇总；qB 不可用时才回退历史 task 记录。"""
+        live = self._live_qb_brush_size()
+        if live is not None:
+            return live
         total_size = 0.0
         for task_id in self._task_configs:
             if task_id == current_task_id and current_torrent_tasks is not None:
