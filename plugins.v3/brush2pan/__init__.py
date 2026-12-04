@@ -239,7 +239,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.24"
+    plugin_version = "0.5.25"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -268,7 +268,10 @@ class Brush2Pan(_PluginBase):
         self._prefilter_cfg = raw_config.get("prefilter") if isinstance(raw_config.get("prefilter"), dict) else (data_prefilter if isinstance(data_prefilter, dict) else {"enabled": False})
         if isinstance(self._prefilter_cfg, dict):
             self._prefilter_cfg.setdefault("require_tmdb", True)
-        self._random_cfg = raw_config.get("random_fallback") if isinstance(raw_config.get("random_fallback"), dict) else (data_random if isinstance(data_random, dict) else {"enabled": False, "per_round": 1, "reserve_percent": 60})
+        raw_random = raw_config.get("random_fallback") if isinstance(raw_config.get("random_fallback"), dict) else (data_random if isinstance(data_random, dict) else {})
+        # 随机兜底是历史功能，需求文档已明确关闭；默认 false，绝不能因为空配置被 .get(..., True) 打开。
+        self._random_cfg = {"enabled": False, "per_round": 1, "reserve_percent": 100}
+        self._random_cfg.update(raw_random if isinstance(raw_random, dict) else {})
         data_disc = self.get_data("disc_cleanup_cfg") or {}
         self._disc_cleanup_cfg = data_disc if isinstance(data_disc, dict) and data_disc else {"enabled": True, "interval_seconds": 10}
         if self._disc_cleanup_cfg.get("interval_seconds") in (None, 60):
@@ -1104,7 +1107,9 @@ class Brush2Pan(_PluginBase):
             setattr(self, f"_{field}", cfg.get(field))
         self._upload_cfg = cfg.get("upload") if isinstance(cfg.get("upload"), dict) else (data.get("upload_cfg") or {})
         self._prefilter_cfg = cfg.get("prefilter") if isinstance(cfg.get("prefilter"), dict) else (data.get("prefilter_cfg") or {"enabled": False})
-        self._random_cfg = cfg.get("random_fallback") if isinstance(cfg.get("random_fallback"), dict) else (data.get("random_cfg") or {"enabled": False})
+        raw_random = cfg.get("random_fallback") if isinstance(cfg.get("random_fallback"), dict) else (data.get("random_cfg") or {})
+        self._random_cfg = {"enabled": False, "per_round": 1, "reserve_percent": 100}
+        self._random_cfg.update(raw_random if isinstance(raw_random, dict) else {})
         # 任务配置
         self._task_configs = {}
         self._task_locks = {}
@@ -2136,7 +2141,7 @@ class Brush2Pan(_PluginBase):
             pre_ok, preason = self._prefilter_candidate(torrent)
             if not pre_ok:
                 report["reason_counts"][f"直传预筛：{preason}"] += 1
-                if self._random_cfg.get("enabled", True):
+                if self._random_cfg.get("enabled", False):
                     random_rejected.append(torrent)
                 continue
             # 所有通过预筛的候选先入全局池；本轮成功加种后标记 used。
@@ -2397,14 +2402,14 @@ class Brush2Pan(_PluginBase):
         if report.get("added_count") or not random_rejected:
             return
         self._sync_runtime_settings_from_data()
-        if not self._random_cfg.get("enabled", True):
+        if not self._random_cfg.get("enabled", False):
             return
         # A + 百分比预留槽：全局并发仍为 N，预留 ceil(N*percent%) 给预筛通过的合适影片；
         # 随机兜底只能使用其余槽位。
         try:
-            reserve_percent = float(self._random_cfg.get("reserve_percent", 60) or 0)
+            reserve_percent = float(self._random_cfg.get("reserve_percent", 100) or 0)
         except Exception:
-            reserve_percent = 60.0
+            reserve_percent = 100.0
         global_maxdl = getattr(self, "_global_maxdlcount", None)
         if global_maxdl:
             import math
