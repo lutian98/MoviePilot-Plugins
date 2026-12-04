@@ -234,7 +234,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.21"
+    plugin_version = "0.5.22"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -2156,6 +2156,8 @@ class Brush2Pan(_PluginBase):
                 torrent.title or "",
                 torrent.description or "",
                 int(torrent.size or 0),
+                media_source=getattr(torrent, "media_source", "") or "",
+                media_id=getattr(torrent, "media_id", "") or "",
             )
         except Exception as err:
             logger.warning(f"直传预筛异常，按放行处理：{err}")
