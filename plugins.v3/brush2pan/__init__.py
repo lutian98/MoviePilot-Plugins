@@ -234,7 +234,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.18"
+    plugin_version = "0.5.19"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -2013,6 +2013,20 @@ class Brush2Pan(_PluginBase):
 
     def _live_qb_brush_size(self) -> Optional[float]:
         """以 qB 当前实际存在的刷流种子为准计算全局体积，避免历史 task 记录误超限。"""
+        # 优先用当前任务绑定的下载器客户端，避免重复登录/上下文丢失。
+        try:
+            client = self.downloader
+            if client and hasattr(client, "torrents_info"):
+                total = 0.0
+                for t in client.torrents_info() or []:
+                    tags = str(getattr(t, "tags", "") or "")
+                    if "刷流-" in tags:
+                        total += float(getattr(t, "size", 0) or 0)
+                logger.info(f"刷流直传：全局保种体积按 qB 实际种子计算 {total/1024**3:.1f} GiB")
+                return total
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"刷流直传：下载器客户端读取刷流体积失败: {err}")
+        # 兜底：直接走 qB HTTP API
         ctx_fn = getattr(self, "_qb_http_context", None)
         if not callable(ctx_fn):
             return None
@@ -2029,6 +2043,7 @@ class Brush2Pan(_PluginBase):
                 tags = [t.strip() for t in str(row.get("tags") or "").split(",") if t.strip()]
                 if any(tag.startswith("刷流-") for tag in tags):
                     total += float(row.get("size") or 0)
+            logger.info(f"刷流直传：全局保种体积按 qB HTTP 实际种子计算 {total/1024**3:.1f} GiB")
             return total
         except Exception as err:  # noqa: BLE001
             logger.warning(f"刷流直传：读取 qB 实际做种体积失败，回退 task 记录: {err}")
