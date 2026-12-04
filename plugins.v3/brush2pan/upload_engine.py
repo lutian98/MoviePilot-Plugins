@@ -253,14 +253,33 @@ class UploadEngine:
         claims[tmdb_id] = {"title": title or "", "ts": now}
         self._save_prefilter_claims(claims)
 
-    def release_prefilter_claim(self, title: str) -> None:
-        """下载器添加失败时释放占位，避免同片在 TTL 内被永久挡住。"""
-        if not title:
-            return
+    def release_prefilter_claim(self, tmdb_id=None, title: str = "") -> None:
+        """释放预筛占位：下载器添加失败，或精判失败（非重复版本）时调用。"""
+        tmdb_id = str(tmdb_id or "")
+        title_norm = self._norm_title(str(title or ""))
         claims = self._prefilter_claims()
-        keep = {k: v for k, v in claims.items()
-                if not (isinstance(v, dict) and str(v.get("title") or "") == str(title))}
-        if len(keep) != len(claims):
+        if not claims:
+            return
+        keep = {}
+        removed = 0
+        for key, val in claims.items():
+            if not isinstance(val, dict):
+                continue
+            claim_title = self._norm_title(str(val.get("title") or ""))
+            hit = False
+            if tmdb_id and str(key) == tmdb_id:
+                hit = True
+            elif title_norm and claim_title:
+                if claim_title == title_norm:
+                    hit = True
+                elif len(title_norm) >= 8 and len(claim_title) >= 8:
+                    if title_norm in claim_title or claim_title in title_norm:
+                        hit = True
+            if hit:
+                removed += 1
+            else:
+                keep[key] = val
+        if removed:
             self._save_prefilter_claims(keep)
 
     @property
@@ -1108,6 +1127,16 @@ class UploadEngine:
                     continue
                 self._process_torrent(t, state, client)
                 self._enrich_record(state.get(getattr(t, "hash", "")), t)
+                # 精判失败（非“同片重复”）时释放预筛占位，允许同片其他发行版本再试；
+                # 同片重复说明已经有成功/在传版本，占位应保留，避免重复下载。
+                rec = state.get(getattr(t, "hash", ""))
+                if isinstance(rec, dict) and rec.get("status") == "review":
+                    reason = str(rec.get("reason") or "")
+                    if not ("同片" in reason or "重复版本" in reason):
+                        self.release_prefilter_claim(
+                            tmdb_id=rec.get("tmdb"),
+                            title=rec.get("name") or getattr(t, "name", ""),
+                        )
             except Exception as e:  # noqa: BLE001
                 h = getattr(t, "hash", "")
                 logger.warning(f"刷流直传：处理种子异常 {getattr(t,'name','')}: {e}")
