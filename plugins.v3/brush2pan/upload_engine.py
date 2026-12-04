@@ -485,6 +485,24 @@ class UploadEngine:
                 return result
         return None
 
+    def _tmdb_find_by_imdb(self, imdb_id: str, is_tv: bool = False) -> Optional[dict]:
+        """按站点给出的 IMDb ID 反查 TMDB，解决英文标题/中文片名不一致导致 strict match 失败。"""
+        imdb_id = str(imdb_id or "").strip()
+        if not self._tmdb_key or not imdb_id.startswith("tt"):
+            return None
+        try:
+            r = requests.get(f"https://api.themoviedb.org/3/find/{imdb_id}",
+                             params={"api_key": self._tmdb_key, "external_source": "imdb_id",
+                                     "language": "zh-CN"},
+                             timeout=20, proxies=self._proxies())
+            if r.status_code != 200:
+                return None
+            data = r.json() or {}
+            rows = data.get("tv_results" if is_tv else "movie_results") or []
+            return rows[0] if rows else None
+        except Exception:
+            return None
+
     def _tmdb_detail(self, tmdb_id, is_tv: bool = False) -> Optional[dict]:
         if not self._tmdb_key or not tmdb_id:
             return None
@@ -1677,7 +1695,8 @@ class UploadEngine:
         return "copying", "复制中"
 
     # ---------- 预筛 / 删除保护（供 BrushFlow 宿主调用） ----------
-    def prefilter_torrent(self, title: str, description: str, size: int) -> Tuple[bool, str]:
+    def prefilter_torrent(self, title: str, description: str, size: int,
+                          media_source: str = "", media_id: str = "") -> Tuple[bool, str]:
         """下载前粗筛：只挡确定性不合适的，中字/真实音轨留给下载后精判。"""
         meta = self._parse_release(title or "")
         if meta.get("is_tv"):
@@ -1702,6 +1721,10 @@ class UploadEngine:
             pass
         tmdb = self._tmdb_search(meta["cn"] or meta["title"], meta["year"], meta["is_tv"],
                                 extra_variants=meta.get("variants"))
+        if not tmdb and str(media_source or "").lower() == "imdb" and str(media_id or "").startswith("tt"):
+            tmdb = self._tmdb_find_by_imdb(media_id, meta["is_tv"])
+            if tmdb:
+                logger.info(f"刷流直传：按 IMDb {media_id} 补识别 TMDB {tmdb.get('id')} ({title})")
         if tmdb:
             tmdb_id = tmdb.get("id")
             existing = self._same_film_state(tmdb_id)
