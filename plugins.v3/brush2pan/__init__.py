@@ -12,6 +12,7 @@ import uuid
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 from zoneinfo import ZoneInfo
@@ -226,6 +227,10 @@ class BrushTaskConfig:
         return data
 
 
+PREFILTER_POOL_KEY = "prefilter_pool_v1"
+_PREFILTER_POOL_LOCK = threading.Lock()
+
+
 class Brush2Pan(_PluginBase):
     """
     多站点独立任务刷流插件
@@ -234,7 +239,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.23"
+    plugin_version = "0.5.24"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -1999,7 +2004,11 @@ class Brush2Pan(_PluginBase):
             global_seeding_size=global_seeding_size,
             random_rejected=random_rejected,
         )
-        self.__random_fallback(task, site, torrent_tasks, all_torrent_tasks, report, random_rejected)
+        # 本轮实际加种 0 时，优先从全局预筛通过池补 1 个最旧且仍免费的；池空/无可用才走原随机兜底。
+        if not report.get("added_count"):
+            self.__prefilter_pool_fallback(task, site, torrent_tasks, all_torrent_tasks, report)
+        if not report.get("added_count"):
+            self.__random_fallback(task, site, torrent_tasks, all_torrent_tasks, report, random_rejected)
         self._save_current_task_data("torrents", torrent_tasks)
         self._recalculate_statistics(task.id)
 
@@ -2130,6 +2139,8 @@ class Brush2Pan(_PluginBase):
                 if self._random_cfg.get("enabled", True):
                     random_rejected.append(torrent)
                 continue
+            # 所有通过预筛的候选先入全局池；本轮成功加种后标记 used。
+            self._pool_store(torrent, site, task)
             hash_string = self.__download(torrent)
             if not hash_string:
                 try:
@@ -2141,10 +2152,190 @@ class Brush2Pan(_PluginBase):
                 report["reason_counts"]["下载器添加失败"] += 1
                 continue
             self._record_download_added(torrent, site, task, hash_string, torrent_tasks, all_torrent_tasks, report)
+            self._pool_mark(self._prefilter_pool_key(torrent, site), "used")
             seeding_size += torrent.size
             global_seeding_size += torrent.size
         report["filtered_count"] = max(report["candidate_count"] - report["added_count"], 0)
         report["result"] = "completed"
+
+    # ---------------- 预筛通过全局储水池 ----------------
+    @staticmethod
+    def _prefilter_pool_key(torrent: Any, site: Any) -> str:
+        sid = str(getattr(site, "id", getattr(torrent, "site", "")) or "")
+        page = str(getattr(torrent, "page_url", "") or "")
+        if page:
+            return f"{sid}|{page}"
+        return f"{sid}|{getattr(torrent, 'title', '')}|{int(getattr(torrent, 'size', 0) or 0)}"
+
+    @staticmethod
+    def _prefilter_pool_record(torrent: Any, site: Any, task: Any) -> dict:
+        keys = (
+            "site", "site_name", "site_cookie", "site_ua", "site_proxy", "site_order",
+            "site_downloader", "title", "description", "media_source", "media_id",
+            "enclosure", "page_url", "size", "seeders", "peers", "grabs", "pubdate",
+            "date_elapsed", "freedate", "uploadvolumefactor", "downloadvolumefactor",
+            "hit_and_run", "labels", "pri_order", "category", "volume_factor", "freedate_diff",
+        )
+        rec = {k: getattr(torrent, k, None) for k in keys}
+        rec.update({
+            "site_id": getattr(site, "id", None),
+            "task_id": getattr(task, "id", ""),
+            "task_name": getattr(task, "name", ""),
+            "stored_at": time.time(),
+            "status": "available",
+        })
+        return rec
+
+    @staticmethod
+    def _pool_is_free(rec: dict) -> bool:
+        try:
+            dvf = float(rec.get("downloadvolumefactor") or 0)
+        except (TypeError, ValueError):
+            dvf = 1.0
+        if dvf > 0 and "免费" not in str(rec.get("volume_factor") or ""):
+            return False
+        freedate = rec.get("freedate")
+        if freedate:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    return datetime.strptime(str(freedate), fmt).timestamp() > time.time()
+                except ValueError:
+                    continue
+        return True
+
+    def _pool_load(self) -> dict:
+        data = self.get_data(PREFILTER_POOL_KEY) or {}
+        return data if isinstance(data, dict) else {}
+
+    def _pool_save(self, data: dict) -> None:
+        # 只保留 available / 最近 used；过期和超过 7 天的记录清掉，避免无限增长。
+        now = time.time()
+        clean = {}
+        for key, rec in (data or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            status = str(rec.get("status") or "available")
+            if status == "used":
+                if now - float(rec.get("used_at") or rec.get("stored_at") or 0) > 7 * 86400:
+                    continue
+            elif status == "available":
+                if not self._pool_is_free(rec):
+                    continue
+            else:
+                continue
+            clean[key] = rec
+        # 超过 500 条时保留最近写入的 500 条（池按 pubdate 取最旧，写入时间只用于裁剪）。
+        if len(clean) > 500:
+            clean = dict(sorted(clean.items(), key=lambda kv: float(kv[1].get("stored_at") or 0), reverse=True)[:500])
+        self.save_data(PREFILTER_POOL_KEY, clean)
+
+    def _pool_store(self, torrent: Any, site: Any, task: Any) -> None:
+        if not getattr(torrent, "enclosure", None):
+            return
+        key = self._prefilter_pool_key(torrent, site)
+        with _PREFILTER_POOL_LOCK:
+            data = self._pool_load()
+            old = data.get(key)
+            if isinstance(old, dict) and old.get("status") == "used":
+                return
+            data[key] = self._prefilter_pool_record(torrent, site, task)
+            self._pool_save(data)
+            logger.info(f"刷流直传：预筛通过入池 {getattr(torrent, 'title', '')}（pubdate={getattr(torrent, 'pubdate', '')}）")
+
+    def _pool_mark(self, key: str, status: str, error: str = "") -> None:
+        with _PREFILTER_POOL_LOCK:
+            data = self._pool_load()
+            rec = data.get(key)
+            if not isinstance(rec, dict):
+                return
+            rec["status"] = status
+            if status == "used":
+                rec["used_at"] = time.time()
+            if error:
+                rec["last_error"] = str(error)[:200]
+            self._pool_save(data)
+
+    def _pool_to_torrent(self, rec: dict) -> Optional[Any]:
+        if not rec.get("enclosure"):
+            return None
+        keys = (
+            "site", "site_name", "site_cookie", "site_ua", "site_proxy", "site_order",
+            "site_downloader", "title", "description", "media_source", "media_id",
+            "enclosure", "page_url", "size", "seeders", "peers", "grabs", "pubdate",
+            "date_elapsed", "freedate", "uploadvolumefactor", "downloadvolumefactor",
+            "hit_and_run", "labels", "pri_order", "category", "volume_factor", "freedate_diff",
+        )
+        return SimpleNamespace(**{k: rec.get(k) for k in keys})
+
+    def _pool_release_claim(self, torrent: Any) -> None:
+        try:
+            engine = getattr(self, "_upload_engine", None)
+            if engine:
+                engine.release_prefilter_claim(title=getattr(torrent, "title", ""))
+        except Exception:
+            pass
+
+    def __prefilter_pool_fallback(self, task: Any, site: Any,
+                                  torrent_tasks: Dict[str, dict],
+                                  all_torrent_tasks: Dict[str, dict],
+                                  report: dict) -> None:
+        """本轮加种 0 时，从全局预筛通过池按 pubdate 最旧且仍免费的候选补 1 个。"""
+        data = self._pool_load()
+        now = time.time()
+        rows = []
+        for key, rec in data.items():
+            if not isinstance(rec, dict) or rec.get("status") != "available":
+                continue
+            if not self._pool_is_free(rec):
+                self._pool_mark(key, "expired")
+                continue
+            rows.append((str(rec.get("pubdate") or ""), float(rec.get("stored_at") or 0), key, rec))
+        rows.sort(key=lambda x: (x[0], x[1]))
+        if not rows:
+            report["reason_counts"]["存储池没有可补种的免费种子"] += 1
+            return
+        seeding_size = self.__calculate_seeding_torrents_size(torrent_tasks)
+        global_size = self._calculate_global_seeding_size(task.id, torrent_tasks)
+        passed, reason = self.__evaluate_pre_conditions_for_brush(include_network_conditions=False)
+        if not passed:
+            report["reason_counts"][f"存储池补种跳过：{reason}"] += 1
+            return
+        for _, _, key, rec in rows[:20]:
+            torrent = self._pool_to_torrent(rec)
+            if not torrent:
+                self._pool_mark(key, "expired")
+                continue
+            pre_ok, preason = self._prefilter_candidate(torrent)
+            if not pre_ok:
+                self._pool_mark(key, "rejected", preason)
+                continue
+            ok, why = self.__evaluate_size_condition_for_brush(
+                seeding_size, torrent.size, global_torrents_size=global_size)
+            if not ok:
+                self._pool_release_claim(torrent)
+                report["reason_counts"][why] += 1
+                return
+            ok, why = self.__evaluate_conditions_for_brush(torrent, all_torrent_tasks)
+            if not ok:
+                self._pool_release_claim(torrent)
+                self._pool_mark(key, "rejected", why or "")
+                continue
+            hash_string = self.__download(torrent)
+            if not hash_string:
+                self._pool_release_claim(torrent)
+                self._pool_mark(key, "available", "下载器添加失败")
+                report["reason_counts"]["存储池下载器添加失败"] += 1
+                continue
+            self._record_download_added(
+                torrent, site, task, hash_string, torrent_tasks, all_torrent_tasks, report,
+                extra={"pool_fallback": True},
+            )
+            self._pool_mark(key, "used")
+            report["pool_fallback"] = {"key": key, "title": getattr(torrent, "title", ""),
+                                       "pubdate": getattr(torrent, "pubdate", "")}
+            logger.info(f"刷流任务 [{getattr(task, 'name', '')}] 存储池补种：{getattr(torrent, 'title', '')}")
+            return
+        report["reason_counts"]["存储池候选均不可用"] += 1
 
     def _prefilter_candidate(self, torrent: TorrentInfo) -> Tuple[bool, str]:
         """下载前预筛：调用上传引擎的粗筛规则。"""
