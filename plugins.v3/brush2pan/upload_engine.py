@@ -64,8 +64,8 @@ MARKER_TOKENS = {
 AUX_TOKENS = {"sample", "samples", "trailer", "trailers", "featurette",
               "featurettes", "extra", "extras", "bonus", "teaser", "teasers",
               "花絮", "预告", "样片"}
-RES_TOKENS = {"2160p", "1080p", "1080i", "720p", "480p", "4k"}
-RES_OK_RE = re.compile(r"(?i)(?<![0-9])(?:720p|1080p|1080i|2160p)(?![0-9])")
+RES_TOKENS = {"2160p", "1080p", "1080i", "720p", "480p", "4k", "uhd", "2160", "1080"}
+RES_OK_RE = re.compile(r"(?i)(?<![0-9])(?:720p|1080p|1080i|1080|2160p|2160|4k|uhd)(?![0-9])")
 RES_LOW_RE = re.compile(r"(?i)(?<![0-9])(?:480p|576p|360p|240p)(?![0-9])")
 
 
@@ -388,7 +388,14 @@ class UploadEngine:
         for t in toks:
             lt = t.lower()
             if lt in RES_TOKENS:
-                res = "2160p" if lt == "4k" else ("1080p" if lt == "1080i" else lt)
+                if lt in ("4k", "uhd", "2160", "2160p"):
+                    res = "2160p"
+                elif lt in ("1080", "1080p"):
+                    res = "1080p"
+                elif lt == "1080i":
+                    res = "1080i"
+                elif lt in ("720p", "480p"):
+                    res = lt
                 break
         years = [int(t) for t in toks if re.fullmatch(r"(?:19|20)\d{2}", t)]
         year = years[-1] if years else None
