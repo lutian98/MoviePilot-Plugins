@@ -234,7 +234,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.15"
+    plugin_version = "0.5.16"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -986,6 +986,8 @@ class Brush2Pan(_PluginBase):
                 "year": rec.get("year"),
                 "target_name": rec.get("target_name") or "",
                 "dst_dir": rec.get("dst_dir") or "",
+                "chs": rec.get("chs") or "",
+                "chs_confidence": rec.get("chs_confidence"),
                 "attempts": rec.get("attempts") or 0,
                 "created_at": rec.get("created_at") or rec.get("ts"),
                 "uploaded_at": rec.get("uploaded_at") or rec.get("finished"),
