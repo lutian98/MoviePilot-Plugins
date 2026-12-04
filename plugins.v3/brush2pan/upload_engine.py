@@ -47,6 +47,7 @@ DISC_TITLE_RE = re.compile(
 HARD_SUB_RE = re.compile(r"(?i)(硬字幕|硬sub|hardsub|内嵌中字|内嵌字幕)")
 CHS_CLUE_RE = re.compile(r"(?i)(中字|简中|繁中|中英|国配|国语|双语|中文)")
 RETRY_DELAYS = (300, 900, 3600)
+TMDB_RUNTIME_TOLERANCE_MIN = 10
 MAX_RETRY = 3
 COPY_TIMEOUT = 7200
 # 规则版本：变更后自动重评历史 review 条目（v2=音轨改为只排 TrueHD/DTS，default 轨判定）
@@ -1406,9 +1407,9 @@ class UploadEngine:
         # TMDB 匹配校验：实际时长 vs TMDB runtime（电影）
         if tmdb_runtime and duration:
             diff_min = abs(duration / 60.0 - float(tmdb_runtime))
-            if diff_min > 5:
+            if diff_min > TMDB_RUNTIME_TOLERANCE_MIN:
                 state[h] = {"status": "review", "name": name,
-                            "reason": f"TMDB 匹配存疑（时长 {duration/60:.0f} 分钟 vs {tmdb_runtime} 分钟）",
+                            "reason": f"TMDB 匹配存疑（时长 {duration/60:.0f} 分钟 vs {tmdb_runtime} 分钟，差 {diff_min:.0f} 分钟 > {TMDB_RUNTIME_TOLERANCE_MIN}）",
                             "meta": meta, "tmdb": tmdb.get("id"), "ts": time.time()}
                 logger.info(f"刷流直传：REJECT {name} → TMDB 匹配存疑（时长）")
                 self.save_data("state_v2", state)
