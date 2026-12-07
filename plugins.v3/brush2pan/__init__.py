@@ -239,7 +239,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.26"
+    plugin_version = "0.5.27"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -2587,13 +2587,6 @@ class Brush2Pan(_PluginBase):
         task = self._get_task_config()
         if not task:
             return False, "任务配置不存在"
-        if getattr(task, "name", "") == "我堡":
-            logger.info(
-                "刷流直传：我堡免费检查 title=%r dvf=%r uvf=%r volume_factor=%r freedate=%r",
-                torrent.title, getattr(torrent, "downloadvolumefactor", None),
-                getattr(torrent, "uploadvolumefactor", None),
-                getattr(torrent, "volume_factor", None), getattr(torrent, "freedate", None),
-            )
         task_key = f"{torrent.site_name}{torrent.title}"
         if any(task_key == f"{item.get('site_name')}{item.get('title')}" for item in torrent_tasks.values()):
             return False, "重复种子"
