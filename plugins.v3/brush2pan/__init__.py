@@ -239,7 +239,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.25"
+    plugin_version = "0.5.26"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -2562,6 +2562,22 @@ class Brush2Pan(_PluginBase):
             return False, f"总下载带宽达到上限 {task.maxdlspeed} KB/s"
         return True, None
 
+    @staticmethod
+    def _torrent_is_free(torrent: TorrentInfo) -> bool:
+        """兼容数值/字符串/缺失字段的免费判定；免费字段异常时回退 volume_factor。"""
+        raw = getattr(torrent, "downloadvolumefactor", None)
+        if raw is not None:
+            try:
+                if float(raw) == 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+            if str(raw).strip().lower() in {"0", "0.0", "free", "免费"}:
+                return True
+        if "免费" in str(getattr(torrent, "volume_factor", "") or ""):
+            return True
+        return False
+
     def __evaluate_conditions_for_brush(
         self,
         torrent: TorrentInfo,
@@ -2571,6 +2587,13 @@ class Brush2Pan(_PluginBase):
         task = self._get_task_config()
         if not task:
             return False, "任务配置不存在"
+        if getattr(task, "name", "") == "我堡":
+            logger.info(
+                "刷流直传：我堡免费检查 title=%r dvf=%r uvf=%r volume_factor=%r freedate=%r",
+                torrent.title, getattr(torrent, "downloadvolumefactor", None),
+                getattr(torrent, "uploadvolumefactor", None),
+                getattr(torrent, "volume_factor", None), getattr(torrent, "freedate", None),
+            )
         task_key = f"{torrent.site_name}{torrent.title}"
         if any(task_key == f"{item.get('site_name')}{item.get('title')}" for item in torrent_tasks.values()):
             return False, "重复种子"
@@ -2586,10 +2609,15 @@ class Brush2Pan(_PluginBase):
             for item in torrent_tasks.values()
         ):
             return False, "其他站点存在尚未下载完成的相同种子"
-        if task.freeleech and torrent.downloadvolumefactor != 0:
+        if task.freeleech and not self._torrent_is_free(torrent):
             return False, "非免费种子"
-        if task.freeleech == "2xfree" and torrent.uploadvolumefactor != 2:
-            return False, "非双倍上传种子"
+        if task.freeleech == "2xfree":
+            try:
+                uvf = float(getattr(torrent, "uploadvolumefactor", None))
+            except (TypeError, ValueError):
+                uvf = None
+            if uvf != 2:
+                return False, "非双倍上传种子"
         if task.hr == "yes" and torrent.hit_and_run:
             return False, "存在 H&R"
         if task.include:
