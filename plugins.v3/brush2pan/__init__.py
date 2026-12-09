@@ -239,7 +239,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.27"
+    plugin_version = "0.5.28"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -2120,12 +2120,16 @@ class Brush2Pan(_PluginBase):
         report["candidate_count"] = len(torrents)
         torrents.sort(key=lambda item: item.pubdate or "", reverse=True)
         seeding_size = self.__calculate_seeding_torrents_size(torrent_tasks)
+        blocked_reason: Optional[str] = None
         for torrent in torrents:
-            passed, reason = self.__evaluate_pre_conditions_for_brush(include_network_conditions=False)
-            if not passed:
-                report["reason_counts"][reason] += 1
-                report["result"] = "precondition_blocked"
-                break
+            # 并发/前置条件一旦被挡，不要直接 break：继续把剩余免费候选过预筛并存入池子；
+            # 只是不再向下载器加种。否则并发满时通过预筛的种子会全部丢失。
+            if blocked_reason is None:
+                passed, reason = self.__evaluate_pre_conditions_for_brush(include_network_conditions=False)
+                if not passed:
+                    blocked_reason = reason
+                    report["reason_counts"][reason] += 1
+                    report["result"] = "precondition_blocked"
             passed, reason = self.__evaluate_size_condition_for_brush(
                 seeding_size,
                 torrent.size,
@@ -2138,7 +2142,7 @@ class Brush2Pan(_PluginBase):
             if not passed:
                 report["reason_counts"][reason] += 1
                 continue
-            pre_ok, preason = self._prefilter_candidate(torrent)
+            pre_ok, preason = self._prefilter_candidate(torrent, claim=(blocked_reason is None))
             if not pre_ok:
                 report["reason_counts"][f"直传预筛：{preason}"] += 1
                 if self._random_cfg.get("enabled", False):
@@ -2146,6 +2150,9 @@ class Brush2Pan(_PluginBase):
                 continue
             # 所有通过预筛的候选先入全局池；本轮成功加种后标记 used。
             self._pool_store(torrent, site, task)
+            if blocked_reason is not None:
+                report["pool_collected"] = int(report.get("pool_collected") or 0) + 1
+                continue
             hash_string = self.__download(torrent)
             if not hash_string:
                 try:
@@ -2161,7 +2168,8 @@ class Brush2Pan(_PluginBase):
             seeding_size += torrent.size
             global_seeding_size += torrent.size
         report["filtered_count"] = max(report["candidate_count"] - report["added_count"], 0)
-        report["result"] = "completed"
+        if blocked_reason is None:
+            report["result"] = "completed"
 
     # ---------------- 预筛通过全局储水池 ----------------
     @staticmethod
@@ -2342,7 +2350,7 @@ class Brush2Pan(_PluginBase):
             return
         report["reason_counts"]["存储池候选均不可用"] += 1
 
-    def _prefilter_candidate(self, torrent: TorrentInfo) -> Tuple[bool, str]:
+    def _prefilter_candidate(self, torrent: TorrentInfo, claim: bool = True) -> Tuple[bool, str]:
         """下载前预筛：调用上传引擎的粗筛规则。"""
         engine = getattr(self, "_upload_engine", None)
         if not engine or not self._prefilter_cfg.get("enabled", True):
@@ -2354,6 +2362,7 @@ class Brush2Pan(_PluginBase):
                 int(torrent.size or 0),
                 media_source=getattr(torrent, "media_source", "") or "",
                 media_id=getattr(torrent, "media_id", "") or "",
+                claim=claim,
             )
         except Exception as err:
             logger.warning(f"直传预筛异常，按放行处理：{err}")
