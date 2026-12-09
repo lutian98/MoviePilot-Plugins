@@ -1697,7 +1697,8 @@ class UploadEngine:
 
     # ---------- 预筛 / 删除保护（供 BrushFlow 宿主调用） ----------
     def prefilter_torrent(self, title: str, description: str, size: int,
-                          media_source: str = "", media_id: str = "") -> Tuple[bool, str]:
+                          media_source: str = "", media_id: str = "",
+                          claim: bool = True) -> Tuple[bool, str]:
         """下载前粗筛：只挡确定性不合适的，中字/真实音轨留给下载后精判。"""
         meta = self._parse_release(title or "")
         if meta.get("is_tv"):
@@ -1744,7 +1745,7 @@ class UploadEngine:
             # 无法识别 TMDB 的种子不下载：先浪费一个下载槽/流量，最后仍会被精判拒绝。
             return False, "TMDB 未识别"
         # 中字不确定：宽松放行，下载后 _has_chs 精判
-        if tmdb:
+        if tmdb and claim:
             self.claim_prefilter_tmdb(tmdb.get("id"), title or "")
         return True, ""
 
