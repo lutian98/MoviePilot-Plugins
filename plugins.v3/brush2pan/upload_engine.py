@@ -520,9 +520,6 @@ class UploadEngine:
 
     # ---------- IMDb 成人（色情）过滤 ----------
     def _imdb_dir(self):
-        return self.get_data_path() / "imdb"
-
-    def _imdb_dir(self):
         """优先复用旧 Brush2Pan 插件已下载的 IMDb 数据集，避免重复 221MB 下载。"""
         legacy = Path("/config/plugins/Brush2Pan/imdb")
         try:
@@ -1090,6 +1087,11 @@ class UploadEngine:
 
     def _media_duration(self, video: dict) -> Optional[float]:
         path = os.path.join(self._save_prefix, (video.get("name") or "").lstrip("/"))
+        cache = getattr(self, "_duration_cache", None)
+        if cache is None:
+            cache = self._duration_cache = {}
+        if path in cache:
+            return cache[path]
         ffprobe = shutil.which("ffprobe") or "/usr/local/bin/ffprobe"
         try:
             r = subprocess.run([ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", path],
@@ -1097,7 +1099,10 @@ class UploadEngine:
             if r.returncode != 0:
                 return None
             dur = float(json.loads(r.stdout or "{}").get("format", {}).get("duration") or 0)
-            return dur or None
+            if dur:
+                cache[path] = dur
+                return dur
+            return None
         except Exception:
             return None
 
