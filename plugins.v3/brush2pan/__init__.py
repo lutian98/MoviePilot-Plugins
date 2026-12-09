@@ -239,7 +239,7 @@ class Brush2Pan(_PluginBase):
     plugin_name = "刷流直传 115"
     plugin_desc = "站点刷流 + 下载前预筛 + 下载后精判 + CD2 直传 115，一体化插件。"
     plugin_icon = "brush2pan.png"
-    plugin_version = "0.5.28"
+    plugin_version = "0.5.29"
     plugin_author = "lutian98"
     author_url = "https://github.com/lutian98/MoviePilot-Plugins"
     plugin_config_prefix = "brush2pan_"
@@ -1991,11 +1991,14 @@ class Brush2Pan(_PluginBase):
             report["result"] = "precondition_blocked"
             report["reason_counts"][reason] = 1
             return
+        initial_blocked_reason: Optional[str] = None
         passed, reason = self.__evaluate_pre_conditions_for_brush()
         if not passed:
+            # 并发/带宽被挡时仍继续抓取候选并做预筛入池，只是不向下载器加种；
+            # 否则并发满的时候所有通过预筛的候选都会丢失。
+            initial_blocked_reason = reason
             report["result"] = "precondition_blocked"
             report["reason_counts"][reason] = 1
-            return
         all_torrent_tasks = self._load_all_torrent_tasks()
         subscribe_titles = self.__get_subscribe_titles()
         self._sync_runtime_settings_from_data()
@@ -2008,6 +2011,7 @@ class Brush2Pan(_PluginBase):
             report=report,
             global_seeding_size=global_seeding_size,
             random_rejected=random_rejected,
+            initial_blocked_reason=initial_blocked_reason,
         )
         # 本轮实际加种 0 时，优先从全局预筛通过池补 1 个最旧且仍免费的；池空/无可用才走原随机兜底。
         if not report.get("added_count"):
@@ -2102,6 +2106,7 @@ class Brush2Pan(_PluginBase):
         report: dict,
         global_seeding_size: float,
         random_rejected: List[Any],
+        initial_blocked_reason: Optional[str] = None,
     ) -> None:
         """获取当前任务站点候选并逐项执行保留的选种规则"""
         task = self._get_task_config()
@@ -2120,7 +2125,7 @@ class Brush2Pan(_PluginBase):
         report["candidate_count"] = len(torrents)
         torrents.sort(key=lambda item: item.pubdate or "", reverse=True)
         seeding_size = self.__calculate_seeding_torrents_size(torrent_tasks)
-        blocked_reason: Optional[str] = None
+        blocked_reason: Optional[str] = initial_blocked_reason
         for torrent in torrents:
             # 并发/前置条件一旦被挡，不要直接 break：继续把剩余免费候选过预筛并存入池子；
             # 只是不再向下载器加种。否则并发满时通过预筛的种子会全部丢失。
